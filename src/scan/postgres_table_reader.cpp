@@ -22,6 +22,7 @@ extern "C" {
 #include "optimizer/planner.h"
 #include "tcop/tcopprot.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/wait_event.h"
@@ -39,8 +40,8 @@ namespace pgduckdb {
 
 PostgresTableReader::PostgresTableReader()
     : table_scan_query(), table_scan_query_desc(nullptr), table_scan_planstate(nullptr),
-      parallel_executor_info(nullptr), parallel_worker_readers(nullptr), slot(nullptr), nworkers_launched(0),
-      nreaders(0), next_parallel_reader(0), entered_parallel_mode(false), cleaned_up(false) {
+      parallel_executor_info(nullptr), parallel_worker_readers(nullptr), slot(nullptr), thread_slots_context(nullptr),
+      nworkers_launched(0), nreaders(0), next_parallel_reader(0), entered_parallel_mode(false), cleaned_up(false) {
 }
 
 void
@@ -145,10 +146,7 @@ PostgresTableReader::InitRunWithParallelScan(PlannedStmt *planned_stmt, bool cou
 }
 
 /*
- * Initializes a tuple slot for the current query.
- *
- * The returned TupleTableSlot is allocated in the context of `table_scan_query_desc->estate`
- * and will be automatically cleaned up when `table_scan_query_desc` is destroyed.
+ * Initializes a tuple slot that a DuckDB thread converts the rows of the scan in.
  *
  * Returns NULL if the table reader has already been cleaned up, e.g., if concurrent threads
  * have finished the scan and triggered cleanup).
@@ -162,14 +160,27 @@ PostgresTableReader::InitTupleSlot() {
 /*
  * The slots are deformed by DuckDB threads without holding the GlobalProcessLock. Deforming a tuple caches the
  * attribute offsets in the tuple descriptor of the slot, so every slot gets its own copy of the descriptor.
+ *
+ * The slots and their descriptors are not part of the executor state of the scan: when the transaction aborts, e.g.
+ * with an open cursor over a streamed DuckDB result, Postgres frees the memory of the portal, and the executor state
+ * of the scan is freed before the memory of the DuckDB query, which is where the DuckDB query is stopped (see
+ * ReleaseDuckdbResourcesCallback). DuckDB threads could still convert rows in these slots until then. So they are kept
+ * in a context of the transaction, which an abort only frees after the DuckDB query is gone. The cleanup of the scan
+ * deletes it otherwise.
  */
 TupleTableSlot *
 PostgresTableReader::InitTupleSlotUnsafe() {
-	EState *estate = table_scan_query_desc->estate;
-	MemoryContext old_context = MemoryContextSwitchTo(estate->es_query_cxt);
+	if (!thread_slots_context) {
+		thread_slots_context =
+		    AllocSetContextCreate(TopTransactionContext, "PostgresTableReaderThreadSlots", ALLOCSET_SMALL_SIZES);
+	}
+	MemoryContext old_context = MemoryContextSwitchTo(thread_slots_context);
 	TupleDesc tuple_desc = CreateTupleDescCopy(table_scan_planstate->ps_ResultTupleDesc);
+	// The slots only hold minimal tuples that they don't own, and the descriptor isn't reference counted, so deleting
+	// the context releases everything
+	TupleTableSlot *thread_slot = MakeSingleTupleTableSlot(tuple_desc, &TTSOpsMinimalTuple);
 	MemoryContextSwitchTo(old_context);
-	return ExecInitExtraTupleSlot(estate, tuple_desc, &TTSOpsMinimalTuple);
+	return thread_slot;
 }
 
 PostgresTableReader::~PostgresTableReader() {
@@ -272,6 +283,12 @@ PostgresTableReader::FinishCleanupUnsafe() {
 	if (entered_parallel_mode) {
 		entered_parallel_mode = false;
 		ExitParallelMode();
+	}
+
+	if (thread_slots_context) {
+		MemoryContext context = thread_slots_context;
+		thread_slots_context = nullptr;
+		MemoryContextDelete(context);
 	}
 }
 
