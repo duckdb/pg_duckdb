@@ -30,11 +30,12 @@ jobs:
           required_extensions: citus,citus_columnar
           repository: https://github.com/citusdata/citus.git
           version: v14.3.0
-        - name: pgvector
-          extension: vector
-          required_extensions: vector
-          repository: https://github.com/pgvector/pgvector.git
-          version: v0.8.7
+        - name: ParadeDB
+          extension: pg_search
+          # pg_search needs pgvector, so the pgvector tests run in this job too
+          required_extensions: pg_search,vector
+          repository: https://github.com/paradedb/paradedb.git
+          version: v0.27.1
 
     runs-on: ${{ github.repository_owner == 'duckdb' && 'namespace-profile-linux-x64' || 'ubuntu-24.04' }}
 
@@ -53,6 +54,10 @@ jobs:
           sudo apt-get install -y build-essential libreadline-dev zlib1g-dev flex bison libxml2-dev libxslt-dev \
             libssl-dev libxml2-utils xsltproc pkg-config libc++-dev libc++abi-dev libglib2.0-dev libtinfo6 cmake \
             libstdc++-12-dev ninja-build libcurl4-openssl-dev liblz4-dev libzstd-dev
+          # pgrx, which ParadeDB is built with, needs libclang, and ParadeDB links with lld and OpenBLAS
+          if [ "${{ matrix.extension }}" = pg_search ]; then
+            sudo apt-get install -y libclang-dev lld libopenblas-dev
+          fi
           echo "${PWD}/postgres/inst/bin" >> $GITHUB_PATH
 
       - name: ccache
@@ -120,6 +125,24 @@ jobs:
         working-directory: duckdb
         run: ERROR_ON_WARNING=1 make -j8 install
 
+      # ParadeDB is built with pgrx, whose cargo plugin is built and installed with cargo. This only provides rustup
+      # (the ref of this action names the toolchain), the build step below installs the toolchain ParadeDB pins.
+      - name: Install Rust
+        if: matrix.extension == 'pg_search'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache the ParadeDB build
+        if: matrix.extension == 'pg_search'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/cargo-pgrx
+            ~/.cargo/registry
+            ~/paradedb-target
+          key: paradedb-${{ github.repository_owner == 'duckdb' && 'namespace-profile-linux-x64' || 'ubuntu-24.04' }}-${{ matrix.version }}-${{ steps.versions.outputs.postgres_sha }}
+          restore-keys: |
+            paradedb-${{ github.repository_owner == 'duckdb' && 'namespace-profile-linux-x64' || 'ubuntu-24.04' }}-${{ matrix.version }}-
+
       - name: Build ${{ matrix.name }} ${{ matrix.version }}
         run: |
           git clone --branch ${{ matrix.version }} --depth 1 ${{ matrix.repository }} other_extension
@@ -135,8 +158,19 @@ jobs:
               ./configure PG_CONFIG=$PG_CONFIG --without-libcurl
               make -j8 install
               ;;
-            vector)
-              make -j8 install PG_CONFIG=$PG_CONFIG
+            pg_search)
+              git clone --branch v0.8.7 --depth 1 https://github.com/pgvector/pgvector.git ../pgvector
+              make -C ../pgvector -j8 install PG_CONFIG=$PG_CONFIG
+              # The Rust toolchain of ParadeDB, and the cargo-pgrx version that matches its pgrx dependency
+              rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal
+              PGRX_VERSION=$(sed -n 's/^pgrx = "=*\([0-9.]*\)"$/\1/p' Cargo.toml)
+              if [ "$(cargo pgrx --version 2>/dev/null)" != "cargo-pgrx $PGRX_VERSION" ]; then
+                cargo install --locked --force cargo-pgrx --version "$PGRX_VERSION"
+              fi
+              PG_MAJOR=$($PG_CONFIG --version | sed 's/^PostgreSQL \([0-9]*\).*/\1/')
+              cargo pgrx init --pg$PG_MAJOR $PG_CONFIG
+              cd pg_search
+              CARGO_TARGET_DIR=$HOME/paradedb-target cargo pgrx install --release --pg-config $PG_CONFIG --no-default-features --features pg$PG_MAJOR
               ;;
           esac
 

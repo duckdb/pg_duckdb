@@ -104,7 +104,7 @@ table_relation_fetch_toast_slice(const struct varatt_external &toast_pointer, in
 	return true;
 }
 
-static struct varlena *
+struct varlena *
 ToastFetchDatum(struct varlena *attr) {
 	if (!VARATT_IS_EXTERNAL_ONDISK(attr)) {
 		throw duckdb::InvalidInputException("(PGDuckDB/ToastFetchDatum) Shouldn't be called for non-ondisk datums");
@@ -140,18 +140,25 @@ ToastFetchDatum(struct varlena *attr) {
 	return result;
 }
 
-// This function is thread-safe and does not utilize the PostgreSQL memory context.
+Datum
+DetoastFetchedDatum(struct varlena *fetched, bool *should_free) {
+	*should_free = true;
+	if (VARATT_IS_COMPRESSED(fetched)) {
+		struct varlena *decompressed = ToastDecompressDatum(fetched);
+		duckdb_free(fetched);
+		return reinterpret_cast<Datum>(decompressed);
+	}
+	return reinterpret_cast<Datum>(fetched);
+}
+
+// This function is thread-safe and does not utilize the PostgreSQL memory context. Reading values stored out of line
+// runs Postgres code on the main thread (see ToastFetchDatum).
 Datum
 DetoastPostgresDatum(struct varlena *attr, bool *should_free) {
 	struct varlena *toasted_value = nullptr;
 	*should_free = true;
 	if (VARATT_IS_EXTERNAL_ONDISK(attr)) {
-		toasted_value = ToastFetchDatum(attr);
-		if (VARATT_IS_COMPRESSED(toasted_value)) {
-			struct varlena *tmp = toasted_value;
-			toasted_value = ToastDecompressDatum(tmp);
-			duckdb_free(tmp);
-		}
+		return DetoastFetchedDatum(ToastFetchDatum(attr), should_free);
 	} else if (VARATT_IS_EXTERNAL_INDIRECT(attr)) {
 		struct varatt_indirect redirect;
 		VARATT_EXTERNAL_GET_POINTER(redirect, attr);

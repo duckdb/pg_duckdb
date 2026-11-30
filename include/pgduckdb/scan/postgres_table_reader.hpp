@@ -2,6 +2,11 @@
 
 #include "pgduckdb/pg/declarations.hpp"
 
+#include "duckdb/common/helper.hpp"
+#include "duckdb/common/unique_ptr.hpp"
+
+#include <algorithm>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -9,14 +14,65 @@
 
 namespace pgduckdb {
 
+/*
+ * A growing buffer of bytes. Unlike std::vector<uint8_t>, it doesn't initialize the bytes it adds.
+ *
+ * The main thread appends every row of a parallel scan here for the DuckDB threads (see FetchWorkerTuples), so the
+ * cost per row matters: std::vector<uint8_t> with resize() for the alignment padding and insert() for the row made
+ * parallel scans up to 1.5x slower.
+ */
+class ByteBuffer {
+public:
+	ByteBuffer() : data(), size(0), capacity(0) {
+	}
+
+	// Adds len bytes at the given offset, which must be at least the current size, and returns them
+	uint8_t *
+	Append(size_t offset, size_t len) {
+		size_t new_size = offset + len;
+		if (new_size > capacity) {
+			size_t new_capacity = std::max(new_size, capacity * 2);
+			auto new_data = duckdb::make_unsafe_uniq_array_uninitialized<uint8_t>(new_capacity);
+			if (size > 0) {
+				memcpy(new_data.get(), data.get(), size);
+			}
+			data = std::move(new_data);
+			capacity = new_capacity;
+		}
+		size = new_size;
+		return data.get() + offset;
+	}
+
+	void
+	Clear() {
+		size = 0;
+	}
+
+	size_t
+	Size() const {
+		return size;
+	}
+
+	uint8_t *
+	Data() {
+		return data.get();
+	}
+
+private:
+	duckdb::unsafe_unique_array<uint8_t> data;
+	size_t size;
+	size_t capacity;
+};
+
 class PostgresTableReader {
 public:
 	PostgresTableReader();
 	~PostgresTableReader();
 	TupleTableSlot *GetNextTuple();
 	void Init(std::string table_scan_query, bool count_tuples_only);
-	void Cleanup();
-	bool GetNextMinimalWorkerTuple(std::vector<uint8_t> &minimal_tuple_buffer);
+	void Cleanup(bool query_failed = false);
+	void CleanupIfNeeded(bool query_failed = false) noexcept;
+	bool GetNextMinimalWorkerTuple(ByteBuffer &minimal_tuples, std::vector<size_t> &offsets);
 	TupleTableSlot *InitTupleSlot();
 	int
 	NumWorkersLaunched() const {
@@ -32,6 +88,9 @@ private:
 	void CleanupUnsafe();
 	void FinishCleanupUnsafe();
 	void CleanupAfterErrorUnsafe();
+	void CleanupFailedUnsafe();
+	void TerminateWorkersUnsafe();
+	void Abandon();
 
 	TupleTableSlot *GetNextTupleUnsafe();
 	TupleTableSlot *InitTupleSlotUnsafe();

@@ -16,6 +16,17 @@ extern volatile uint32_t InterruptHoldoffCount;
 
 namespace pgduckdb {
 
+/*
+ * Logs a message through Postgres. Use pd_log. Logging never fails and never blocks.
+ *
+ * On a DuckDB thread the message is formatted with vsnprintf, so no Postgres code runs there, and queued for the main
+ * thread, which logs it when it can (see MainThreadDispatcher). Only the main thread can check whether the level is
+ * interesting, so on a DuckDB thread every message is formatted and queued: don't log from DuckDB threads in code
+ * that runs per row or per chunk.
+ */
+void LogMessage(int elevel, const char *filename, int lineno, const char *funcname, const char *fmt, ...)
+    __attribute__((format(printf, 5, 6)));
+
 /* PG Error level codes */
 #define DEBUG5              10
 #define DEBUG4              11
@@ -44,26 +55,11 @@ namespace pgduckdb {
 #define pd_prevent_errno_in_scope()
 #endif
 
-// errfinish ends with CHECK_FOR_INTERRUPTS, which can raise a Postgres error (e.g. a cancel or an error from a
-// parallel worker). That would longjmp out of the C++ caller, which can be a destructor or a DuckDB thread, so hold
-// interrupts while logging. They are processed at the next CHECK_FOR_INTERRUPTS.
-#define pd_ereport_domain(elevel, domain, ...)                                                                         \
+#define pd_log(elevel, ...)                                                                                            \
 	do {                                                                                                               \
 		pd_prevent_errno_in_scope();                                                                                   \
 		static_assert(elevel >= DEBUG5 && elevel <= WARNING_CLIENT_ONLY, "Invalid error level");                       \
-		if (message_level_is_interesting(elevel)) {                                                                    \
-			std::lock_guard<std::recursive_mutex> __pd_log_lock(pgduckdb::GlobalProcessLock::GetLock());               \
-			InterruptHoldoffCount++;                                                                                   \
-			if (errstart(elevel, domain))                                                                              \
-				__VA_ARGS__, errfinish(__FILE__, __LINE__, __func__);                                                  \
-			InterruptHoldoffCount--;                                                                                   \
-		}                                                                                                              \
+		pgduckdb::LogMessage(elevel, __FILE__, __LINE__, __func__, __VA_ARGS__);                                       \
 	} while (0)
-
-#define TEXTDOMAIN NULL
-
-#define pd_ereport(elevel, ...) pd_ereport_domain(elevel, TEXTDOMAIN, __VA_ARGS__)
-
-#define pd_log(elevel, ...) pd_ereport(elevel, errmsg_internal(__VA_ARGS__))
 
 } // namespace pgduckdb

@@ -445,3 +445,143 @@ def test_pgvector_with_duckdb_query(pg: Postgres):
     finally:
         pg.sql("DROP TABLE IF EXISTS items")
         pg.sql("DROP EXTENSION vector")
+
+
+@pytest.fixture(params=["pg_search,pg_duckdb", "pg_duckdb,pg_search"])
+def paradedb(pg: Postgres, request):
+    """ParadeDB (pg_search), loaded before and after pg_duckdb
+
+    ParadeDB is built with pgrx, which panics when Postgres code calls into it
+    from a different thread than before, e.g. in its planner hook. So the
+    Postgres code of the scans that DuckDB runs must not run on DuckDB threads.
+    """
+    require_extension(pg, "pg_search")
+    pg.configure(f"shared_preload_libraries = '{request.param}'\n")
+    pg.restart()
+    # pg_search needs the vector extension
+    pg.sql("CREATE EXTENSION IF NOT EXISTS pg_search CASCADE")
+    try:
+        yield pg
+    finally:
+        pg.sql("DROP EXTENSION pg_search")
+        pg.sql("DROP EXTENSION IF EXISTS vector")
+
+
+def test_paradedb(paradedb: Postgres, tmp_path):
+    """Scanning Postgres tables for DuckDB crashed the server with ParadeDB loaded"""
+    pg = paradedb
+    try:
+        pg.sql(
+            "CREATE TABLE items (id int, description text, category text, rating int, attrs jsonb, tags text[])"
+        )
+        pg.sql(
+            "INSERT INTO items SELECT i, 'item ' || i || CASE WHEN i % 10 = 0 THEN ' running shoes' ELSE ' socks' END,"
+            " 'category' || (i % 5), i % 5 + 1, jsonb_build_object('i', i), ARRAY['t' || (i % 3)]"
+            " FROM generate_series(1, 100000) i"
+        )
+        pg.sql(
+            "CREATE INDEX items_idx ON items USING bm25 (id, description, category, rating)"
+        )
+        pg.sql("CREATE TABLE ratings (rating int, label text)")
+        pg.sql(
+            "INSERT INTO ratings SELECT i, 'rating' || i FROM generate_series(1, 5) i"
+        )
+        pg.sql("ANALYZE")
+
+        with pg.cur() as cur:
+            cur.sql("SET duckdb.force_execution = true")
+            # With and without Postgres parallel workers. With them, DuckDB
+            # also scans the table with multiple threads.
+            for workers in [0, 2]:
+                cur.sql(f"SET duckdb.max_workers_per_postgres_scan = {workers}")
+                assert cur.sql("SELECT count(*), sum(rating) FROM items") == (
+                    100000,
+                    300000,
+                )
+                # DuckDB sets up the scans of a join on its own threads
+                assert cur.sql(
+                    "SELECT r.label, count(*) FROM items i JOIN ratings r USING (rating) GROUP BY 1 ORDER BY 1"
+                ) == [(f"rating{i}", 20000) for i in range(1, 6)]
+                assert (
+                    cur.sql(
+                        "SELECT count(*) FROM (SELECT id FROM items UNION ALL SELECT rating FROM ratings) x"
+                    )
+                    == 100005
+                )
+                # Converting these types needs Postgres code
+                assert cur.sql(
+                    "SELECT sum((attrs->>'i')::int), count(*) FILTER (WHERE tags[1] = 't0') FROM items"
+                ) == (5000050000, 33333)
+            cur.sql("RESET duckdb.max_workers_per_postgres_scan")
+
+            # DuckDB doesn't know the ParadeDB operators, so searches fall back
+            # to Postgres
+            assert (
+                cur.sql("SELECT count(*) FROM items WHERE description @@@ 'shoes'")
+                == 10000
+            )
+            assert cur.sql(
+                "SELECT id FROM items WHERE description @@@ 'shoes' ORDER BY paradedb.score(id) DESC, id LIMIT 3"
+            ) == [10, 20, 30]
+
+            # Writing the table to DuckDB tables
+            cur.sql(
+                "CREATE TEMP TABLE items_copy USING duckdb AS SELECT id, category FROM items"
+            )
+            cur.sql(
+                "INSERT INTO items_copy SELECT id + 100000, category FROM items WHERE rating = 1"
+            )
+            assert cur.sql("SELECT count(*) FROM items_copy") == 120000
+
+        parquet_path = tmp_path / "items.parquet"
+        pg.sql(f"COPY items TO '{parquet_path}' (FORMAT parquet)")
+        assert pg.sql(f"SELECT count(*) FROM read_parquet('{parquet_path}')") == 100000
+    finally:
+        pg.sql("DROP TABLE IF EXISTS items, ratings")
+
+
+def test_paradedb_with_duckdb_queries(paradedb: Postgres, tmp_path):
+    """Combining ParadeDB searches with DuckDB queries"""
+    pg = paradedb
+    try:
+        pg.sql("CREATE TABLE docs (id int, body text, category_id int)")
+        pg.sql(
+            "INSERT INTO docs SELECT i, CASE WHEN i % 4 = 0 THEN 'fast database' ELSE 'slow storage' END, i % 3"
+            " FROM generate_series(1, 1000) i"
+        )
+        pg.sql("CREATE INDEX docs_idx ON docs USING bm25 (id, body)")
+        categories = tmp_path / "categories.parquet"
+        pg.sql(
+            "COPY (SELECT i AS id, 'category' || i AS name FROM generate_series(0, 2) i)"
+            f" TO '{categories}' (FORMAT parquet)"
+        )
+
+        with pg.cur() as cur:
+            # A search can't run in DuckDB, so store its results in a table...
+            cur.sql(
+                "CREATE TEMP TABLE hits AS SELECT id, paradedb.score(id) AS score FROM docs WHERE body @@@ 'database'"
+            )
+            assert cur.sql("SELECT count(*) FROM hits") == 250
+
+            # ...and join them with Parquet files and the indexed table in DuckDB
+            cur.sql("SET duckdb.force_execution = true")
+            assert cur.sql(
+                f"SELECT c['name'], count(*) FROM hits h JOIN docs d USING (id)"
+                f" JOIN read_parquet('{categories}') c ON c['id']::int = d.category_id GROUP BY 1 ORDER BY 1"
+            ) == [("category0", 83), ("category1", 84), ("category2", 83)]
+
+            # The other way around, store the result of duckdb.query() in a table
+            # and use it in a search
+            cur.sql(
+                "CREATE TEMP TABLE wanted AS SELECT r['id']::int AS id"
+                " FROM duckdb.query($$ SELECT range AS id FROM range(1, 101) $$) r"
+            )
+            cur.sql("SET duckdb.force_execution = false")
+            assert (
+                cur.sql(
+                    "SELECT count(*) FROM docs WHERE body @@@ 'database' AND id IN (SELECT id FROM wanted)"
+                )
+                == 25
+            )
+    finally:
+        pg.sql("DROP TABLE IF EXISTS docs")
