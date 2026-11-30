@@ -25,6 +25,11 @@ IsInTransactionBlock(bool is_top_level) {
 	return PostgresFunctionGuard(::IsInTransactionBlock, is_top_level);
 }
 
+bool
+IsTransactionState() {
+	return PostgresFunctionGuard(::IsTransactionState);
+}
+
 /*
  * Returns true if the current transaction accessed any temporary relations.
  * Postgres uses the same check to decide whether it needs to truncate ON

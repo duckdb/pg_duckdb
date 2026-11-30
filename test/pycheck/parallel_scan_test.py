@@ -1,5 +1,6 @@
 import os
 import threading
+import time
 
 import psycopg
 import psycopg.sql
@@ -176,3 +177,69 @@ def test_parallel_worker_error_after_limit(pg: Postgres):
             assert notices == []
         # Make sure that the test hit the case of a worker error that is caught in the cleanup
         assert "Failed to clean up Postgres scan" in log.read()
+
+
+@pytest.mark.timeout(60)
+def test_cancel_while_parallel_worker_waits_for_lock(pg: Postgres):
+    """
+    Cancel a query (here with a statement timeout) while the Postgres parallel
+    worker of its scan waits for a lock.
+
+    The cancel was raised on time, but the cleanup of the scan then waited for
+    the worker to finish, i.e. until the lock was released, and the query
+    could not be cancelled during that wait. The cleanup after a failed query
+    now terminates the workers instead.
+    """
+    pg.create_user("lock_reader", psycopg.sql.SQL("IN ROLE duckdb_group"))
+    pg.sql(
+        psycopg.sql.SQL("GRANT USAGE ON SCHEMA {} TO lock_reader").format(
+            psycopg.sql.Identifier(pg.sql("SELECT current_schema()"))
+        )
+    )
+    pg.sql("CREATE TABLE lockme (x int)")
+    pg.sql("INSERT INTO lockme VALUES (1)")
+    # The policy function takes a lock, so the worker waits when another session holds a conflicting lock
+    pg.sql("""
+        CREATE FUNCTION chk(id bigint) RETURNS boolean
+        LANGUAGE plpgsql STABLE PARALLEL SAFE SECURITY DEFINER
+        AS $$ BEGIN RETURN EXISTS (SELECT 1 FROM lockme); END $$
+    """)
+    pg.sql("CREATE TABLE p AS SELECT g::bigint AS id FROM generate_series(1, 200000) g")
+    pg.sql("ALTER TABLE p ENABLE ROW LEVEL SECURITY")
+    pg.sql("CREATE POLICY r ON p FOR SELECT USING (chk(id))")
+    pg.sql("GRANT SELECT ON p TO lock_reader")
+    pg.sql("ANALYZE p")
+
+    with pg.cur() as locker, pg.cur() as reader:
+        reader.sql("SET ROLE lock_reader")
+        reader.sql("SET duckdb.force_execution = true")
+        reader.sql("SET duckdb.max_workers_per_postgres_scan = 2")
+        locker.sql("BEGIN")
+        locker.sql("LOCK lockme IN ACCESS EXCLUSIVE MODE")
+        # If the query waits for the lock, release it after a while, so that the test fails instead of hanging
+        released = threading.Event()
+
+        def release_lock():
+            if not released.is_set():
+                released.set()
+                locker.sql("COMMIT")
+
+        watchdog = threading.Timer(15, release_lock)
+        watchdog.start()
+        try:
+            reader.sql("SET statement_timeout = '500ms'")
+            start = time.monotonic()
+            with pytest.raises(
+                psycopg.errors.InternalError,
+                match="canceling statement due to statement timeout",
+            ):
+                reader.sql("SELECT count(*) FROM p")
+            elapsed = time.monotonic() - start
+            reader.sql("RESET statement_timeout")
+        finally:
+            watchdog.cancel()
+            release_lock()
+        assert elapsed < 10, f"the cancelled query took {elapsed:.1f}s"
+
+        # The backend still works
+        assert reader.sql("SELECT count(*) FROM p") == 200000
