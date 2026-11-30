@@ -48,6 +48,8 @@ private:
 	ParallelExecutorInfo *parallel_executor_info;
 	void **parallel_worker_readers;
 	TupleTableSlot *slot;
+	// The slots of the DuckDB threads, see InitTupleSlotUnsafe
+	MemoryContext thread_slots_context;
 	int nworkers_launched;
 	int nreaders;
 	int next_parallel_reader;
