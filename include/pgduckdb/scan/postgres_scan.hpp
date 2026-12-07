@@ -54,7 +54,10 @@ struct PostgresScanLocalState : public duckdb::LocalTableFunctionState {
 
 	PostgresScanGlobalState *global_state;
 	TupleTableSlot *slots[LOCAL_STATE_SLOT_BATCH_SIZE];
-	std::vector<uint8_t> minimal_tuple_buffer[LOCAL_STATE_SLOT_BATCH_SIZE];
+	// The rows of a parallel scan that the main thread fetched from the Postgres parallel workers: MinimalTuples,
+	// stored one after the other at MAXALIGNed offsets
+	ByteBuffer minimal_tuples;
+	std::vector<size_t> minimal_tuple_offsets;
 
 	size_t output_vector_size;
 	bool exhausted_scan;

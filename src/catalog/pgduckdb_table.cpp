@@ -4,8 +4,9 @@
 #include "pgduckdb/catalog/pgduckdb_schema.hpp"
 #include "pgduckdb/logger.hpp"
 #include "pgduckdb/pg/relations.hpp"
-#include "pgduckdb/pgduckdb_process_lock.hpp"
+#include "pgduckdb/pg/transactions.hpp"
 #include "pgduckdb/pgduckdb_types.hpp" // ConvertPostgresToDuckColumnType
+#include "pgduckdb/pgduckdb_utils.hpp"
 
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 
@@ -26,14 +27,23 @@ PostgresTable::GetColumns() const {
 }
 
 PostgresTable::~PostgresTable() {
-	std::lock_guard<std::recursive_mutex> lock(GlobalProcessLock::GetLock());
-	CloseRelation(rel);
+	try {
+		RunPostgresOnMainThread("~PostgresTable", [&]() {
+			// When the (sub)transaction aborts, its resource owner releases the relation
+			if (pg::IsTransactionState()) {
+				CloseRelation(rel);
+			}
+		});
+	} catch (std::exception &ex) {
+		// The relation is closed by the transaction abort that follows the failed query
+		pd_log(LOG, "(PGDuckDB/~PostgresTable) Failed to close relation: %s",
+		       duckdb::ErrorData(ex).RawMessage().c_str());
+	}
 }
 
 Relation
 PostgresTable::OpenRelation(Oid relid) {
-	std::lock_guard<std::recursive_mutex> lock(GlobalProcessLock::GetLock());
-	return pgduckdb::OpenRelation(relid);
+	return RunPostgresOnMainThread("PostgresTable::OpenRelation", [&]() { return pgduckdb::OpenRelation(relid); });
 }
 
 void

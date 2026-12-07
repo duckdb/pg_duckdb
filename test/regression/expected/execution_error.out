@@ -9,6 +9,13 @@ ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) Conversion Error: Could not convert
 LINE 1: SELECT (a)::integer AS a FROM pgduckdb.public.int_as_varchar
                   ^^^^^^^^^
 DROP TABLE int_as_varchar;
+-- An error after DuckDB started streaming the result fails the query, instead of
+-- silently ending the result early
+BEGIN;
+DECLARE c CURSOR FOR SELECT r['x'] FROM duckdb.query($$ SELECT CASE WHEN range > 300000 THEN error('boom') ELSE range END AS x FROM range(1000000) $$) r;
+MOVE FORWARD ALL IN c;
+ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) Invalid Input Error: boom
+ROLLBACK;
 \set VERBOSITY verbose
 select * from duckdb.raw_query('aaaaa');
 WARNING:  01000: (PGDuckDB/CreatePlan) Prepared query returned an error: Catalog Error: Table Function with name raw_query does not exist!

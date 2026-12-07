@@ -44,6 +44,8 @@ namespace pgduckdb::pg {
 void CommandCounterIncrement();
 CommandId GetCurrentCommandId(bool used = false);
 bool IsInTransactionBlock(bool top_level);
+// Whether the current (sub)transaction is in progress, i.e. not aborting or committing
+bool IsTransactionState();
 bool AccessedTempNamespace();
 void PreventInTransactionBlock(bool is_top_level, const char *statement_type);
 void RegisterXactCallback(XactCallback callback, void *arg);

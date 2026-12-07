@@ -8,12 +8,14 @@
 #include "pgduckdb/pgduckdb_hooks.hpp"
 #include "pgduckdb/pgduckdb_planner.hpp"
 #include "pgduckdb/pgduckdb_types.hpp"
+#include "pgduckdb/pgduckdb_utils.hpp"
 #include "pgduckdb/vendor/pg_explain.hpp"
 #include "pgduckdb/pg/explain.hpp"
 
 extern "C" {
 #include "postgres.h"
 #include "miscadmin.h"
+#include "storage/ipc.h"
 #include "tcop/pquery.h"
 #include "nodes/params.h"
 #include "utils/ruleutils.h"
@@ -22,7 +24,7 @@ extern "C" {
 #include "pgduckdb/pgduckdb_node.hpp"
 #include "pgduckdb/pgduckdb_duckdb.hpp"
 #include "pgduckdb/utility/cpp_wrapper.hpp"
-#include "pgduckdb/utility/signal_guard.hpp"
+#include "pgduckdb/utility/main_thread_dispatcher.hpp"
 
 bool duckdb_explain_analyze = false;
 bool duckdb_explain_ctas = false;
@@ -47,6 +49,9 @@ typedef struct DuckdbScanState {
 	bool fetch_next;
 	duckdb::unique_ptr<duckdb::QueryResult> query_results;
 	duckdb::unique_ptr<duckdb::QueryResultStream<>> query_stream;
+	// Open while DuckDB executes the query, see MainThreadDispatcher. Must stop accepting work before the result is
+	// destroyed.
+	duckdb::unique_ptr<pgduckdb::MainThreadDispatcher::Scope> dispatch_scope;
 	duckdb::idx_t column_count;
 	duckdb::unique_ptr<duckdb::DataChunk> current_data_chunk;
 	duckdb::idx_t current_row;
@@ -60,9 +65,32 @@ typedef struct DuckdbScanState {
  */
 static void
 ReleaseDuckdbResources(DuckdbScanState *state) {
+	if (state->dispatch_scope) {
+		// Destroying an unfinished result waits for the DuckDB tasks of the query, which must not wait for this
+		// thread then
+		state->dispatch_scope->StopAccepting();
+	}
+	bool interrupted = false;
+	bool failed = false;
+	if (state->query_stream) {
+		interrupted |= pgduckdb::InterruptIfOpen(*state->duckdb_connection->context, *state->query_stream);
+		failed |= state->query_stream->HasError();
+	}
+	if (state->query_results) {
+		interrupted |= pgduckdb::InterruptIfOpen(*state->duckdb_connection->context, *state->query_results);
+		failed |= state->query_results->HasError();
+	}
+	if (state->dispatch_scope && (interrupted || failed)) {
+		state->dispatch_scope->MarkQueryFailed();
+	}
 	state->query_results.reset();
 	state->query_stream.reset();
+	if (interrupted) {
+		state->duckdb_connection->context->ClearInterrupt();
+	}
 	state->current_data_chunk.reset();
+	// Cleans up the Postgres scans that DuckDB didn't finish
+	state->dispatch_scope.reset();
 
 	if (state->prepared_statement) {
 		delete state->prepared_statement;
@@ -87,6 +115,15 @@ CleanupDuckdbScanState(DuckdbScanState *state) {
  */
 static void
 ReleaseDuckdbResourcesCallback(void *arg) {
+	if (proc_exit_inprogress) {
+		/*
+		 * The backend exits, e.g. because it was terminated. That can happen
+		 * in the middle of a DuckDB task that runs Postgres code, which holds
+		 * locks of DuckDB that destroying its objects needs. The process
+		 * exits anyway, so leave them alone.
+		 */
+		return;
+	}
 	try {
 		ReleaseDuckdbResources((DuckdbScanState *)arg);
 	} catch (std::exception &ex) {
@@ -200,11 +237,33 @@ FetchChunk(DuckdbScanState *state) {
 	if (!state->query_stream) {
 		return state->query_results->Fetch();
 	}
-	auto chunk = state->query_stream->Fetch();
-	if (chunk) {
-		chunk->Flatten();
+
+	// DuckDB threads still execute the query, and can wait for this thread to run their Postgres code (see
+	// MainThreadDispatcher). QueryResultStream::Fetch() would execute tasks until a chunk is available, without
+	// running that work. So this executes the tasks itself.
+	auto &stream = *state->query_stream;
+	duckdb::unique_ptr<duckdb::DataChunk> chunk;
+	while (true) {
+		pgduckdb::MainThreadDispatcher::ProcessPending();
+		auto result_state = stream.TryFetch(chunk);
+		if (chunk) {
+			chunk->Flatten();
+			return chunk;
+		}
+		if (result_state == duckdb::QueryResultState::FINISHED) {
+			if (state->dispatch_scope) {
+				// DuckDB doesn't use the Postgres scans of the query anymore, so release them now instead of when
+				// the result is destroyed, which can be much later, e.g. for a cursor
+				state->dispatch_scope->Close();
+				state->dispatch_scope.reset();
+			}
+			return nullptr;
+		}
+		if (result_state == duckdb::QueryResultState::EXECUTION_ERROR) {
+			stream.GetErrorObject().Throw();
+		}
+		stream.ExecuteTask();
 	}
-	return chunk;
 }
 
 static void
@@ -247,67 +306,95 @@ ExecuteQuery(DuckdbScanState *state) {
 	// to race conditions on Postgres resources.
 	// Checkout discussion: https://github.com/duckdb/pg_duckdb/discussions/866
 	bool allow_stream_result = !pgduckdb::ContainsPostgresTable((Node *)state->query, NULL);
-	auto pending = prepared.Submit(named_values);
-	if (pending->HasError()) {
-		return pending->ThrowError();
-	}
-	if (!allow_stream_result) {
-		pending->Materialize();
-	}
 
-	auto execution_result = duckdb::QueryResultState::NOT_READY;
-	while (true) {
-		execution_result = pending->ExecuteTask();
-		if (allow_stream_result ? duckdb::IsObservable(execution_result) : duckdb::IsTerminal(execution_result)) {
-			break;
+	// While DuckDB executes the query, this thread runs the Postgres code of DuckDB threads (see
+	// MainThreadDispatcher). DuckDB can start executing the query, and set up Postgres scans, during Submit.
+	auto dispatch_scope = duckdb::make_uniq<pgduckdb::MainThreadDispatcher::Scope>(*state->duckdb_connection->context);
+	duckdb::unique_ptr<duckdb::QueryResult> pending;
+	// Whether this function interrupted the query, see below
+	bool interrupted = false;
+	try {
+		pending = prepared.Submit(named_values);
+		if (pending->HasError()) {
+			return pending->ThrowError();
+		}
+		if (!allow_stream_result) {
+			pending->Materialize();
 		}
 
-		if (execution_result == duckdb::QueryResultState::NO_TASKS_AVAILABLE) {
-			// The remaining tasks run on DuckDB threads, which can be waiting for signals that only the main thread
-			// handles (e.g. the ones notifying about finished parallel workers). Make sure Postgres code that ran on
-			// a DuckDB thread did not leave all signals blocked on the main thread.
-			pgduckdb::ThreadSignalUnblockGuard::UnblockMainThread();
-		}
-
-		if (QueryCancelPending) {
-			auto &connection = state->duckdb_connection;
-			// Send an interrupt
-			connection->Interrupt();
-			auto &executor = duckdb::Executor::Get(*connection->context);
-			// Wait for all tasks to terminate
-			executor.CancelTasks();
-
-			try {
-				// When the "Query cancelled" exception below is thrown,
-				// various destructors are called, among which `PostgresTableReader`'s
-				// which cleanup the PG state. If an exception is thrown during
-				// the stack unwinding and call to PG function, it results in an
-				// undefined behavior which materialize as a process crash.
-				// So to avoid that, we eagerly consume the pending tasks.
-				do {
-					execution_result = pending->ExecuteTask();
-				} while (!duckdb::IsTerminal(execution_result) &&
-				         execution_result != duckdb::QueryResultState::NO_TASKS_AVAILABLE);
-
-				pending->Close();
-			} catch (std::exception &ex) {
+		auto execution_result = duckdb::QueryResultState::NOT_READY;
+		while (true) {
+			pgduckdb::MainThreadDispatcher::ProcessPending();
+			execution_result = pending->ExecuteTask();
+			if (allow_stream_result ? duckdb::IsObservable(execution_result) : duckdb::IsTerminal(execution_result)) {
+				break;
 			}
-			// Delete the scan state
-			// Process the interrupt on the Postgres side
-			ProcessInterrupts();
-			throw duckdb::Exception(duckdb::ExceptionType::EXECUTOR, "Query cancelled");
+
+			if (QueryCancelPending) {
+				// CancelTasks() below waits for all tasks, so the ones that wait for this thread have to give up
+				dispatch_scope->StopAccepting();
+				auto &connection = state->duckdb_connection;
+				// Send an interrupt
+				connection->Interrupt();
+				interrupted = true;
+				auto &executor = duckdb::Executor::Get(*connection->context);
+				// Wait for all tasks to terminate
+				executor.CancelTasks();
+
+				try {
+					// When the "Query cancelled" exception below is thrown,
+					// various destructors are called, among which `PostgresTableReader`'s
+					// which cleanup the PG state. If an exception is thrown during
+					// the stack unwinding and call to PG function, it results in an
+					// undefined behavior which materialize as a process crash.
+					// So to avoid that, we eagerly consume the pending tasks.
+					do {
+						execution_result = pending->ExecuteTask();
+					} while (!duckdb::IsTerminal(execution_result) &&
+					         execution_result != duckdb::QueryResultState::NO_TASKS_AVAILABLE);
+
+					pending->Close();
+				} catch (std::exception &ex) {
+				}
+				// Raise the Postgres error of the cancel request. It tells why the query was cancelled (user request,
+				// statement or lock timeout), like a cancel that arrives while a Postgres scan runs Postgres code.
+				pgduckdb::RunPostgresOnMainThread("ExecuteQuery", []() { ProcessInterrupts(); });
+				throw duckdb::Exception(duckdb::ExceptionType::EXECUTOR, "Query cancelled");
+			}
 		}
-	}
 
-	if (execution_result == duckdb::QueryResultState::EXECUTION_ERROR) {
-		return pending->ThrowError();
-	}
+		if (execution_result == duckdb::QueryResultState::EXECUTION_ERROR) {
+			return pending->ThrowError();
+		}
 
-	state->column_count = pending->ColumnCount();
-	if (allow_stream_result) {
-		state->query_stream = duckdb::make_uniq<duckdb::QueryResultStream<>>(std::move(pending));
-	} else {
-		state->query_results = std::move(pending);
+		state->column_count = pending->ColumnCount();
+		if (allow_stream_result) {
+			state->query_stream = duckdb::make_uniq<duckdb::QueryResultStream<>>(std::move(pending));
+			// DuckDB threads keep executing the query while the result is streamed
+			state->dispatch_scope = std::move(dispatch_scope);
+		} else {
+			// The result is complete, DuckDB doesn't use the Postgres scans of the query anymore
+			dispatch_scope->Close();
+			state->query_results = std::move(pending);
+		}
+	} catch (...) {
+		// Destroying an unfinished result waits for the DuckDB tasks of the query, which must not wait for this thread
+		// then. The scope cleans up the Postgres scans after that.
+		if (dispatch_scope) {
+			dispatch_scope->MarkQueryFailed();
+			dispatch_scope->StopAccepting();
+		}
+		if (pending) {
+			interrupted |= pgduckdb::InterruptIfOpen(*state->duckdb_connection->context, *pending);
+		}
+		pending.reset();
+		// The query is gone, so its interrupt must not interrupt anything that runs before the next query. Only clear
+		// an interrupt that this function raised: when Submit was refused because another result is open, the flag
+		// can be the abort signal of that other query.
+		if (interrupted) {
+			state->duckdb_connection->context->ClearInterrupt();
+		}
+		throw;
 	}
 	state->is_executed = true;
 }

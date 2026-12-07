@@ -75,3 +75,4 @@ test: parallel_postgres_scan
 test: postgres_table_etl
 test: order_by
 test: allowed_directories
+test: cursor_postgres_scan

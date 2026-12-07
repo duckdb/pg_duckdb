@@ -38,6 +38,7 @@ extern "C" {
 #include "lib/stringinfo.h"
 #include "miscadmin.h"        // superuser
 #include "nodes/value.h"      // strVal
+#include "storage/ipc.h"      // before_shmem_exit
 #include "utils/fmgrprotos.h" // pg_sequence_last_value
 #include "utils/lsyscache.h"  // get_relname_relid
 }
@@ -75,6 +76,16 @@ DidWrites(duckdb::ClientContext &context) {
 
 DuckDBManager DuckDBManager::manager_instance;
 
+/*
+ * Runs before ShutdownPostgres aborts the transaction when the backend exits, because callbacks run in the reverse
+ * order of registration. DuckDB threads that wait for the main thread to run their Postgres code give up then: when
+ * the backend exits because of a FATAL error raised in the middle of a DuckDB task, the main thread won't run it.
+ */
+static void
+DuckdbBeforeShmemExit(int /*code*/, Datum /*arg*/) {
+	MainThreadDispatcher::SetExiting();
+}
+
 template <typename T>
 std::string
 ToString(T value) {
@@ -94,6 +105,12 @@ ToString(char *value) {
 void
 DuckDBManager::Initialize() {
 	elog(DEBUG2, "(PGDuckDB/DuckDBManager) Creating DuckDB instance");
+
+	static bool registered_exit_callback = false;
+	if (!registered_exit_callback) {
+		before_shmem_exit(DuckdbBeforeShmemExit, 0);
+		registered_exit_callback = true;
+	}
 
 	// Block signals before initializing DuckDB to ensure signal is handled by the Postgres main thread only
 	pgduckdb::ThreadSignalBlockGuard guard;

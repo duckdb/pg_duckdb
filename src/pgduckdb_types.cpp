@@ -7,6 +7,8 @@
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 
+#include <utility>
+
 #include "pgduckdb/pgduckdb_guc.hpp"
 #include "pgduckdb/pgduckdb_types.hpp"
 #include "pgduckdb/pgduckdb_metadata_cache.hpp"
@@ -2207,9 +2209,62 @@ IsThreadSafeTypeForPostgresToDuckDB(Oid attr_type, duckdb::LogicalTypeId duckdb_
 }
 
 /*
+ * The values of a column of a batch of tuples that are stored out of line in a TOAST table, read on the main thread.
+ */
+struct ToastFetchedValues {
+	ToastFetchedValues() : values() {
+	}
+
+	~ToastFetchedValues() {
+		for (auto value : values) {
+			if (value) {
+				duckdb_free(value);
+			}
+		}
+	}
+
+	ToastFetchedValues(const ToastFetchedValues &) = delete;
+	ToastFetchedValues &operator=(const ToastFetchedValues &) = delete;
+
+	void
+	FetchOnMainThread(TupleTableSlot **slots, int num_slots, int column) {
+		bool any_external = false;
+		for (int row = 0; row < num_slots && !any_external; row++) {
+			any_external = !slots[row]->tts_isnull[column] &&
+			               VARATT_IS_EXTERNAL_ONDISK(reinterpret_cast<varlena *>(slots[row]->tts_values[column]));
+		}
+		if (!any_external) {
+			return;
+		}
+
+		values.assign(num_slots, nullptr);
+		RunPostgresOnMainThread("ToastFetchDatum", [&]() {
+			for (int row = 0; row < num_slots; row++) {
+				auto value = reinterpret_cast<varlena *>(slots[row]->tts_values[column]);
+				if (!slots[row]->tts_isnull[column] && VARATT_IS_EXTERNAL_ONDISK(value)) {
+					values[row] = ToastFetchDatum(value);
+				}
+			}
+		});
+	}
+
+	// Returns the value of the row and gives up ownership of it, or nullptr if it was not read
+	varlena *
+	Take(int row) {
+		if (values.empty()) {
+			return nullptr;
+		}
+		return std::exchange(values[row], nullptr);
+	}
+
+	std::vector<varlena *> values;
+};
+
+/*
  * Insert batch of tuples into chunk. This function is thread-safe and is meant for multi-threaded scans.
  *
- * Global lock & PG memory context are handled for unsafe types, e.g., JSONB/LIST/VARBIT.
+ * Columns of types whose conversion needs Postgres code, e.g. JSONB/LIST/VARBIT, are converted on the main thread
+ * (see MainThreadDispatcher), using the Postgres memory context of the scan.
  */
 void
 InsertTuplesIntoChunk(duckdb::DataChunk &output, PostgresScanLocalState &scan_local_state, TupleTableSlot **slots,
@@ -2227,38 +2282,49 @@ InsertTuplesIntoChunk(duckdb::DataChunk &output, PostgresScanLocalState &scan_lo
 		auto attr = TupleDescAttr(slots[0]->tts_tupleDescriptor, duckdb_output_index);
 		bool is_safe_type = IsThreadSafeTypeForPostgresToDuckDB(attr->atttypid, result.GetType().id());
 
-		std::unique_ptr<std::lock_guard<std::recursive_mutex>> lock_guard;
-		MemoryContext old_ctx = NULL;
-		if (!is_safe_type) {
-			lock_guard = std::make_unique<std::lock_guard<std::recursive_mutex>>(GlobalProcessLock::GetLock());
-			old_ctx = pg::MemoryContextSwitchTo(scan_global_state->duckdb_scan_memory_ctx);
+		// Reading values that are stored out of line in a TOAST table runs Postgres code, so it happens on the main
+		// thread. Read those of the batch at once there, instead of one by one.
+		ToastFetchedValues fetched;
+		if (is_safe_type && attr->attlen == -1 && !MainThreadDispatcher::IsMainThread()) {
+			fetched.FetchOnMainThread(slots, num_slots, duckdb_output_index);
 		}
 
-		for (int row = 0; row < num_slots; row++) {
-			if (slots[row]->tts_isnull[duckdb_output_index]) {
-				auto &array_mask = duckdb::FlatVector::ValidityMutable(result);
-				array_mask.SetInvalid(scan_local_state.output_vector_size + row);
-			} else {
-				if (attr->attlen == -1) {
-					bool should_free = false;
-					Datum detoasted_value = DetoastPostgresDatum(
-					    reinterpret_cast<varlena *>(slots[row]->tts_values[duckdb_output_index]), &should_free);
-					ConvertPostgresToDuckValue(attr->atttypid, detoasted_value, result,
-					                           scan_local_state.output_vector_size + row);
-					if (should_free) {
-						duckdb_free(reinterpret_cast<void *>(detoasted_value));
-					}
+		auto convert_column = [&]() {
+			for (int row = 0; row < num_slots; row++) {
+				if (slots[row]->tts_isnull[duckdb_output_index]) {
+					auto &array_mask = duckdb::FlatVector::ValidityMutable(result);
+					array_mask.SetInvalid(scan_local_state.output_vector_size + row);
 				} else {
-					ConvertPostgresToDuckValue(attr->atttypid, slots[row]->tts_values[duckdb_output_index], result,
-					                           scan_local_state.output_vector_size + row);
+					if (attr->attlen == -1) {
+						bool should_free = false;
+						varlena *value = fetched.Take(row);
+						Datum detoasted_value =
+						    value ? DetoastFetchedDatum(value, &should_free)
+						          : DetoastPostgresDatum(
+						                reinterpret_cast<varlena *>(slots[row]->tts_values[duckdb_output_index]),
+						                &should_free);
+						ConvertPostgresToDuckValue(attr->atttypid, detoasted_value, result,
+						                           scan_local_state.output_vector_size + row);
+						if (should_free) {
+							duckdb_free(reinterpret_cast<void *>(detoasted_value));
+						}
+					} else {
+						ConvertPostgresToDuckValue(attr->atttypid, slots[row]->tts_values[duckdb_output_index], result,
+						                           scan_local_state.output_vector_size + row);
+					}
 				}
 			}
-		}
+		};
 
-		if (!is_safe_type) {
-			pg::MemoryContextSwitchTo(old_ctx);
-			pg::MemoryContextReset(scan_global_state->duckdb_scan_memory_ctx);
-			// Lock will be automatically unlocked when lock_guard goes out of scope
+		if (is_safe_type) {
+			convert_column();
+		} else {
+			RunPostgresOnMainThread("InsertTuplesIntoChunk", [&]() {
+				MemoryContext old_ctx = pg::MemoryContextSwitchTo(scan_global_state->duckdb_scan_memory_ctx);
+				convert_column();
+				pg::MemoryContextSwitchTo(old_ctx);
+				pg::MemoryContextReset(scan_global_state->duckdb_scan_memory_ctx);
+			});
 		}
 	}
 

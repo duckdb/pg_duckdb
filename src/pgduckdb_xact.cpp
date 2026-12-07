@@ -283,6 +283,10 @@ DuckdbXactCallback_Cpp(XactEvent event) {
 		return;
 	}
 
+	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT || event == XACT_EVENT_PREPARE) {
+		MainThreadDispatcher::AtTransactionEnd();
+	}
+
 	auto connection = DuckDBManager::GetConnectionUnsafe();
 	auto &context = *connection->context;
 
