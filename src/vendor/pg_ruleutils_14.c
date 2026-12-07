@@ -10582,16 +10582,8 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
 			break;
 	}
 	if (needlabel || showtype > 0)
-	{
-		const char *type_name = NULL;
-
-		if (constval->consttype == NUMERICOID && constval->consttypmod < 0)
-			type_name = pgduckdb_numeric_literal_type(extval);
-		if (type_name == NULL)
-			type_name = format_type_with_typemod(constval->consttype,
-											   constval->consttypmod);
-		appendStringInfo(buf, "::%s", type_name);
-	}
+		appendStringInfo(buf, "::%s",
+						 pgduckdb_const_type_name(constval, extval));
 	pfree(extval);
 
 	get_const_collation(constval, context);
