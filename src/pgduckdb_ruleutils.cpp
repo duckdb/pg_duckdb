@@ -1,4 +1,5 @@
 #include "duckdb.hpp"
+#include "duckdb/common/types/decimal.hpp"
 #include "pgduckdb/pg/string_utils.hpp"
 #include "pgduckdb/pgduckdb_types.hpp"
 #include "pgduckdb/pgduckdb_ddl.hpp"
@@ -371,6 +372,32 @@ pgduckdb_show_type(Const *constval, int original_showtype) {
 		return -1;
 	}
 	return original_showtype;
+}
+
+const char *
+pgduckdb_numeric_literal_type(const char *value) {
+	// numeric_out emits finite values in decimal notation. DuckDB interprets a
+	// bare NUMERIC cast as DECIMAL(18,3), which can round or overflow a literal.
+	const char *digits = value + (*value == '-');
+	size_t integer_digits = strspn(digits, "0123456789");
+	if (integer_digits == 0) {
+		return nullptr;
+	}
+
+	const char *end = digits + integer_digits;
+	size_t scale = 0;
+	if (*end == '.') {
+		++end;
+		scale = strspn(end, "0123456789");
+		end += scale;
+	}
+
+	// The leading zero of a value such as 0.0125 does not count toward precision.
+	size_t precision = std::max<size_t>(1, integer_digits - (*digits == '0') + scale);
+	if (*end != '\0' || precision > duckdb::Decimal::MAX_WIDTH_DECIMAL) {
+		return nullptr;
+	}
+	return psprintf("decimal(%zu,%zu)", precision, scale);
 }
 
 bool
