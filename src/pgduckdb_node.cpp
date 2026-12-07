@@ -190,8 +190,8 @@ Duckdb_BeginCustomScan_Cpp(CustomScanState *cscanstate, EState *estate, int /*ef
 	    DuckdbPrepare(duckdb_scan_state->query, explain_prefix->data);
 
 	if (prepared_query->HasError()) {
-		throw duckdb::Exception(duckdb::ExceptionType::EXECUTOR,
-		                        "DuckDB re-planning failed: " + prepared_query->GetError());
+		// Rethrow the error itself instead of its message, so that a Postgres error keeps its SQLSTATE, detail and hint
+		prepared_query->GetErrorObject().Throw("DuckDB re-planning failed: ");
 	}
 
 	if (!is_explain_query) {
