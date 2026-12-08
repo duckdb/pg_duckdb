@@ -11,12 +11,12 @@ extern "C" {
 
 #include "access/relation.h"
 #include "access/htup_details.h"
-#include "catalog/namespace.h"
 #include "catalog/pg_class.h"
 #include "catalog/heap.h"
 #include "catalog/pg_collation.h"
 #include "commands/dbcommands.h"
 #include "commands/tablecmds.h"
+#include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
 #include "lib/stringinfo.h"
@@ -537,7 +537,7 @@ pgduckdb_write_row_refname(StringInfo buf, char *refname, bool is_top_level) {
  * are not escaped yet.
  */
 List *
-pgduckdb_db_and_schema(const char *postgres_schema_name, const char *duckdb_table_am_name, bool is_ddb_foreign) {
+pgduckdb_db_and_schema(const char *postgres_schema_name, const char *duckdb_table_am_name) {
 	if (duckdb_table_am_name == nullptr) {
 		return list_make2((void *)"pgduckdb", (void *)postgres_schema_name);
 	}
@@ -557,7 +557,7 @@ pgduckdb_db_and_schema(const char *postgres_schema_name, const char *duckdb_tabl
 	}
 
 	/* These are MotherDuck tables, so we need credentials to access them */
-	if (!is_ddb_foreign && !pgduckdb::IsMotherDuckEnabled()) {
+	if (!pgduckdb::IsMotherDuckEnabled()) {
 		ereport(ERROR,
 		        (errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 		         errmsg("MotherDuck tables cannot be accessed without MotherDuck credentials"),
@@ -616,8 +616,8 @@ pgduckdb_db_and_schema(const char *postgres_schema_name, const char *duckdb_tabl
  * database are quoted if necessary.
  */
 const char *
-pgduckdb_db_and_schema_string(const char *postgres_schema_name, const char *duckdb_table_am_name, bool is_ddb_foreign) {
-	List *db_and_schema = pgduckdb_db_and_schema(postgres_schema_name, duckdb_table_am_name, is_ddb_foreign);
+pgduckdb_db_and_schema_string(const char *postgres_schema_name, const char *duckdb_table_am_name) {
+	List *db_and_schema = pgduckdb_db_and_schema(postgres_schema_name, duckdb_table_am_name);
 	const char *db_name = (const char *)linitial(db_and_schema);
 	const char *schema_name = (const char *)lsecond(db_and_schema);
 	return psprintf("%s.%s", quote_identifier(db_name), quote_identifier(schema_name));
@@ -630,24 +630,66 @@ pgduckdb_db_and_schema_string(const char *postgres_schema_name, const char *duck
  */
 char *
 pgduckdb_relation_name(Oid relation_oid) {
+	/*
+	 * DuckDB foreign tables don't exist in the DuckDB catalog. We read them
+	 * by calling the DuckDB table function that they are defined with.
+	 */
+	if (pgduckdb::pgduckdb_is_foreign_relation(relation_oid)) {
+		return pgduckdb::ForeignTableFunctionCall(relation_oid);
+	}
+
 	HeapTuple tp = SearchSysCache1(RELOID, ObjectIdGetDatum(relation_oid));
 	if (!HeapTupleIsValid(tp))
 		elog(ERROR, "cache lookup failed for relation %u", relation_oid);
 	Form_pg_class relation = (Form_pg_class)GETSTRUCT(tp);
 	const char *relname = NameStr(relation->relname);
 	const char *postgres_schema_name = get_namespace_name_or_temp(relation->relnamespace);
-	// For DuckDB foreign tables, we explicitly use the DuckDB table access method (AM) name here.
-	// This ensures the planner routes queries intended for these tables through DuckDB for execution.
-	bool is_ddb_foreign = pgduckdb::pgduckdb_is_foreign_relation(relation_oid);
-	const char *duckdb_table_am_name = is_ddb_foreign ? "duckdb" : pgduckdb::DuckdbTableAmGetName(relation_oid);
-	const char *db_and_schema =
-	    pgduckdb_db_and_schema_string(postgres_schema_name, duckdb_table_am_name, is_ddb_foreign);
+	const char *duckdb_table_am_name = pgduckdb::DuckdbTableAmGetName(relation_oid);
+
+	const char *db_and_schema = pgduckdb_db_and_schema_string(postgres_schema_name, duckdb_table_am_name);
 
 	char *result = psprintf("%s.%s", db_and_schema, quote_identifier(relname));
 
 	ReleaseSysCache(tp);
 
 	return result;
+}
+
+/*
+ * A DuckDB foreign table is deparsed as a call of a DuckDB table function (see
+ * pgduckdb_relation_name), so columns that are qualified with the name of the
+ * table can only be resolved if that call has the name of the table as its
+ * alias. Postgres only prints an alias for a table if the RTE has one, so we
+ * give every RTE of a DuckDB foreign table that lacks an alias one that matches
+ * its name. For Postgres that's the same query.
+ */
+static bool
+AddForeignTableAliases(Node *node, void *context) {
+	if (node == NULL) {
+		return false;
+	}
+
+	if (IsA(node, Query)) {
+		Query *query = (Query *)node;
+		foreach_node(RangeTblEntry, rte, query->rtable) {
+			if (rte->rtekind == RTE_RELATION && rte->alias == NULL &&
+			    pgduckdb::pgduckdb_is_foreign_relation(rte->relid)) {
+				rte->alias = makeAlias(rte->eref->aliasname, NIL);
+			}
+		}
+
+#if PG_VERSION_NUM >= 160000
+		return query_tree_walker(query, AddForeignTableAliases, context, 0);
+#else
+		return query_tree_walker(query, (bool (*)())((void *)AddForeignTableAliases), context, 0);
+#endif
+	}
+
+#if PG_VERSION_NUM >= 160000
+	return expression_tree_walker(node, AddForeignTableAliases, context);
+#else
+	return expression_tree_walker(node, (bool (*)())((void *)AddForeignTableAliases), context);
+#endif
 }
 
 /*
@@ -668,6 +710,7 @@ pgduckdb_relation_name(Oid relation_oid) {
 char *
 pgduckdb_get_querydef(Query *query) {
 	outermost_query = true;
+	AddForeignTableAliases((Node *)query, NULL);
 	auto save_nestlevel = NewGUCNestLevel();
 	SetConfigOption("DateStyle", "ISO, YMD", PGC_USERSET, PGC_S_SESSION);
 	char *result = pgduckdb_pg_get_querydef_internal(query, false);
@@ -693,7 +736,7 @@ pgduckdb_get_tabledef(Oid relation_oid) {
 	const char *relation_name = pgduckdb_relation_name(relation_oid);
 	const char *postgres_schema_name = get_namespace_name_or_temp(relation->rd_rel->relnamespace);
 	const char *duckdb_table_am_name = pgduckdb::DuckdbTableAmGetName(relation->rd_tableam);
-	const char *db_and_schema = pgduckdb_db_and_schema_string(postgres_schema_name, duckdb_table_am_name, false);
+	const char *db_and_schema = pgduckdb_db_and_schema_string(postgres_schema_name, duckdb_table_am_name);
 
 	StringInfoData buffer;
 	initStringInfo(&buffer);
@@ -881,7 +924,7 @@ pgduckdb_get_viewdef(const ViewStmt *stmt, const char *postgres_schema_name, con
 	StringInfoData buffer;
 	initStringInfo(&buffer);
 
-	const char *db_and_schema = pgduckdb_db_and_schema_string(postgres_schema_name, "duckdb", false);
+	const char *db_and_schema = pgduckdb_db_and_schema_string(postgres_schema_name, "duckdb");
 	appendStringInfo(&buffer, "CREATE SCHEMA IF NOT EXISTS %s; ", db_and_schema);
 
 	appendStringInfoString(&buffer, "CREATE ");
@@ -953,20 +996,19 @@ cookConstraint(ParseState *pstate, Node *raw_constraint, char *relname) {
 char *
 pgduckdb_get_rename_relationdef(Oid relation_oid, RenameStmt *rename_stmt) {
 	if (rename_stmt->renameType != OBJECT_TABLE && rename_stmt->renameType != OBJECT_VIEW &&
-	    rename_stmt->renameType != OBJECT_COLUMN && rename_stmt->renameType != OBJECT_FOREIGN_TABLE) {
+	    rename_stmt->renameType != OBJECT_COLUMN) {
 		elog(ERROR, "Only renaming tables and columns is supported in DuckDB");
 	}
 
 	Relation relation = relation_open(relation_oid, AccessShareLock);
-	Assert(pgduckdb::IsDuckdbTable(relation) || pgduckdb::pgduckdb_is_foreign_relation(relation_oid) ||
-	       pgduckdb::IsMotherDuckView(relation));
+	Assert(pgduckdb::IsDuckdbTable(relation) || pgduckdb::IsMotherDuckView(relation));
 
 	const char *postgres_schema_name = get_namespace_name_or_temp(relation->rd_rel->relnamespace);
-	const bool is_ddb_foreign = pgduckdb::pgduckdb_is_foreign_relation(relation_oid);
-	const char *db_and_schema = pgduckdb_db_and_schema_string(postgres_schema_name, "duckdb", is_ddb_foreign);
+	const char *db_and_schema = pgduckdb_db_and_schema_string(postgres_schema_name, "duckdb");
 	const char *old_table_name = psprintf("%s.%s", db_and_schema, quote_identifier(rename_stmt->relation->relname));
+
 	const char *relation_type = "TABLE";
-	if (relation->rd_rel->relkind == RELKIND_VIEW || is_ddb_foreign) {
+	if (relation->rd_rel->relkind == RELKIND_VIEW) {
 		relation_type = "VIEW";
 	}
 

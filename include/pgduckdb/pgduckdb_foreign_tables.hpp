@@ -1,7 +1,5 @@
 #pragma once
 
-#include <string>
-
 #include "pgduckdb/pg/declarations.hpp"
 
 namespace pgduckdb {
@@ -9,20 +7,28 @@ namespace pgduckdb {
 // The name of the foreign server that we use for DuckDB foreign tables.
 #define DUCKDB_FOREIGN_SERVER_NAME "duckdb"
 
-void ValidateForeignIdentifier(const char *identifier, const char *context);
+const char *ForeignTableServerName();
 
-std::string BuildForeignTableFunctionCall(const char *reader, const char *location, void *options);
-
-bool EnsureForeignTableLoaded(Oid relid);
-
-void UnloadedForeignTable(Oid relid);
-
-void ResetForeignTableCache();
-
-bool IsForeignTableLoaded(Oid relid);
-
+/* Returns true if the relation is a foreign table of the "duckdb" foreign server. */
 bool pgduckdb_is_foreign_relation(Oid relation_oid);
 
-const char *ForeignTableServerName();
+/* Returns true if the DuckDB table function can be used as the reader of a foreign table. */
+bool IsSupportedForeignTableReader(const char *reader);
+
+/*
+ * Returns the DuckDB table function that reads files of the given format, or
+ * nullptr if the format is not supported. Without a format it's read_parquet.
+ */
+const char *ForeignTableReaderForFormat(const char *format);
+
+/*
+ * Builds the call of a DuckDB table function that reads the location, e.g.
+ * read_csv('file.csv', header = true). The options are a Jsonb object or
+ * nullptr.
+ */
+char *BuildForeignTableFunctionCall(const char *reader, const char *location, void *options);
+
+/* Builds the DuckDB table function call that reads the given foreign table. */
+char *ForeignTableFunctionCall(Oid relation_oid);
 
 } // namespace pgduckdb

@@ -21,6 +21,7 @@ extern "C" {
 #include "optimizer/pathnode.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/jsonb.h"
 
 #include "pgduckdb/vendor/pg_list.hpp"
 }
@@ -28,6 +29,7 @@ extern "C" {
 #include "pgduckdb/pg/string_utils.hpp"
 #include "pgduckdb/pgduckdb_background_worker.hpp"
 #include "pgduckdb/pgduckdb_fdw.hpp"
+#include "pgduckdb/pgduckdb_foreign_tables.hpp"
 #include "pgduckdb/pgduckdb_secrets_helper.hpp"
 #include "pgduckdb/pgduckdb_userdata_cache.hpp"
 
@@ -264,33 +266,62 @@ ValidateMdOptions(List *options_list, Oid context) {
 
 static void
 ValidateForeignTableOptions(List *options_list, Oid context) {
+	const char *location = nullptr;
+	const char *reader = nullptr;
+	const char *format = nullptr;
+
 	// Make sure all options are valid
 	foreach_node(DefElem, def, options_list) {
 		if (!IsValidForeignTableOption(def->defname, context)) {
 			elog(ERROR, "Unknown option: '%s' for duckdb foreign table", def->defname);
 		}
 
-		// Validate that 'options' is valid JSON if provided
-		if (strcmp(def->defname, "options") == 0 && def->arg) {
-			const char *json_str = defGetString(def);
-			if (json_str && *json_str) {
-				// Try to parse as JSONB to validate
-				DirectFunctionCall1(jsonb_in, CStringGetDatum(json_str));
+		const char *value = defGetString(def);
+		if (strcmp(def->defname, "location") == 0) {
+			location = value;
+		} else if (strcmp(def->defname, "reader") == 0) {
+			reader = value;
+		} else if (strcmp(def->defname, "format") == 0) {
+			format = value;
+		} else if (strcmp(def->defname, "options") == 0 && *value) {
+			// Validate that 'options' is a JSON object
+			Jsonb *options = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(value)));
+			if (!JB_ROOT_IS_OBJECT(options)) {
+				elog(ERROR, "Option 'options' of a duckdb foreign table must be a JSON object");
 			}
 		}
 	}
 
 	// location is required for foreign tables
-	bool has_location = false;
-	foreach_node(DefElem, def, options_list) {
-		if (strcmp(def->defname, "location") == 0) {
-			has_location = true;
-			break;
-		}
+	if (location == nullptr || *location == '\0') {
+		elog(ERROR, "Missing required option 'location' for duckdb foreign table");
 	}
 
-	if (!has_location) {
-		elog(ERROR, "Missing required option 'location' for duckdb foreign table");
+	/*
+	 * The reader is used as is in the queries that we send to DuckDB, so it
+	 * can only be one of the table functions that we support. It also has to
+	 * be the one that reads the format, otherwise changing only one of the two
+	 * with ALTER FOREIGN TABLE would silently keep reading the old way.
+	 */
+	const char *format_reader = pgduckdb::ForeignTableReaderForFormat(format);
+	if (format_reader == nullptr) {
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+		                errmsg("Unsupported format '%s' for duckdb foreign table", format),
+		                errhint("Supported formats are parquet, csv, and json.")));
+	}
+
+	if (reader != nullptr) {
+		if (!pgduckdb::IsSupportedForeignTableReader(reader)) {
+			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			                errmsg("Unsupported reader '%s' for duckdb foreign table", reader),
+			                errhint("Supported readers are read_parquet, read_csv, and read_json.")));
+		}
+
+		if (format != nullptr && strcmp(reader, format_reader) != 0) {
+			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			                errmsg("Reader '%s' does not read format '%s'", reader, format),
+			                errhint("Set both options, the reader of this format is '%s'.", format_reader)));
+		}
 	}
 }
 

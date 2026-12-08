@@ -1,75 +1,34 @@
 #include "pgduckdb/pgduckdb_foreign_tables.hpp"
 
-#include <cctype>
-#include <initializer_list>
-#include <cstring>
-#include <sstream>
-#include <string>
-#include <unordered_set>
-
-#include "pgduckdb/pgduckdb_duckdb.hpp"
-#include "pgduckdb/pgduckdb_utils.hpp"
-#include "pgduckdb/pgduckdb_xact.hpp"
-#include "pgduckdb/utility/cpp_wrapper.hpp"
-#include "pgduckdb/vendor/pg_list.hpp"
-
 extern "C" {
 #include "postgres.h"
 
-#include "catalog/namespace.h"
+#include "catalog/pg_class.h"
 #include "commands/defrem.h"
 #include "foreign/foreign.h"
-#include "miscadmin.h"
+#include "lib/stringinfo.h"
 #include "utils/builtins.h"
 #include "utils/jsonb.h"
 #include "utils/lsyscache.h"
-#include "utils/numeric.h"
-#include "utils/rel.h"
-
-#include "pgduckdb/pgduckdb_ruleutils.h"
 }
+
+#include "pgduckdb/vendor/pg_list.hpp"
+
+/*
+ * A DuckDB foreign table is a Postgres catalog entry only, nothing is created
+ * for it in DuckDB. When a query that uses the table is deparsed for DuckDB,
+ * the table is replaced by a call of the DuckDB table function that reads its
+ * location, see pgduckdb_relation_name. That way there is no state in DuckDB
+ * that needs to be kept in sync with the Postgres catalog: a query always uses
+ * the current definition of the table, in every backend and regardless of how
+ * earlier transactions ended.
+ */
 
 namespace {
 
-struct ForeignTableMetadata {
-	ForeignTableMetadata() : reader(), location(), format(), options(nullptr) {
-	}
-
-	ForeignTableMetadata(const ForeignTableMetadata &) = delete;
-	ForeignTableMetadata &operator=(const ForeignTableMetadata &) = delete;
-
-	std::string reader;
-	std::string location;
-	std::string format;
-	Jsonb *options;
-};
-
-static std::unordered_set<Oid> loaded_foreign_tables;
-
-bool
-OptionNameMatches(const char *name, std::initializer_list<const char *> candidates) {
-	for (const char *candidate : candidates) {
-		if (pg_strcasecmp(name, candidate) == 0) {
-			return true;
-		}
-	}
-	return false;
-}
-
-std::string
-LowercaseCopy(const char *value) {
-	if (value == nullptr) {
-		return {};
-	}
-	std::string result(value);
-	for (char &c : result) {
-		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-	}
-	return result;
-}
-
+/* Appends the JSON object as named parameters of a DuckDB table function. */
 void
-AppendDuckdbOptions(std::ostringstream &oss, Jsonb *options) {
+AppendDuckdbOptions(StringInfo buf, Jsonb *options) {
 	if (options == nullptr) {
 		return;
 	}
@@ -110,28 +69,24 @@ AppendDuckdbOptions(std::ostringstream &oss, Jsonb *options) {
 
 		expecting_value = false;
 		skip_nested = false;
-		std::string key_str(key.val.string.val, key.val.string.len);
-		oss << ", " << key_str << " = ";
+		char *key_str = pnstrdup(key.val.string.val, key.val.string.len);
+		appendStringInfo(buf, ", %s = ", key_str);
 
 		switch (v.type) {
 		case jbvNull:
-			oss << "NULL";
+			appendStringInfoString(buf, "NULL");
 			break;
 		case jbvBool:
-			oss << (v.val.boolean ? "true" : "false");
+			appendStringInfoString(buf, v.val.boolean ? "true" : "false");
 			break;
 		case jbvString: {
 			char *value = pnstrdup(v.val.string.val, v.val.string.len);
-			char *quoted = quote_literal_cstr(value);
-			oss << quoted;
-			pfree(quoted);
-			pfree(value);
+			appendStringInfoString(buf, quote_literal_cstr(value));
 			break;
 		}
 		case jbvNumeric: {
 			Datum numeric_text = DirectFunctionCall1(numeric_out, NumericGetDatum(v.val.numeric));
-			oss << DatumGetCString(numeric_text);
-			pfree(DatumGetPointer(numeric_text));
+			appendStringInfoString(buf, DatumGetCString(numeric_text));
 			break;
 		}
 		case jbvBinary:
@@ -142,82 +97,15 @@ AppendDuckdbOptions(std::ostringstream &oss, Jsonb *options) {
 			StringInfoData json_text;
 			initStringInfo(&json_text);
 			JsonbToCString(&json_text, &container_json->root, VARSIZE(container_json));
-			char *quoted = quote_literal_cstr(json_text.data);
-			oss << quoted;
-			pfree(quoted);
-			pfree(json_text.data);
-			pfree(container_json);
+			appendStringInfoString(buf, quote_literal_cstr(json_text.data));
 			break;
 		}
 		default:
 			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-			                errmsg("unsupported value type in duckdb foreign options for key \"%s\"", key_str.c_str()),
+			                errmsg("unsupported value type in duckdb foreign options for key \"%s\"", key_str),
 			                errhint("Only string, numeric, boolean, null, array and object values are supported.")));
 		}
 	}
-}
-
-void
-PopulateMetadataFromOptions(List *options_list, ForeignTableMetadata &out) {
-	foreach_node(DefElem, def, options_list) {
-		const char *value = nullptr;
-		if (def->arg) {
-			value = defGetString(def);
-		}
-		if (value == nullptr) {
-			continue;
-		}
-
-		if (OptionNameMatches(def->defname, {"location"})) {
-			out.location = value;
-		} else if (OptionNameMatches(def->defname, {"reader"})) {
-			out.reader = value;
-		} else if (OptionNameMatches(def->defname, {"format"})) {
-			out.format = LowercaseCopy(value);
-		} else if (OptionNameMatches(def->defname, {"options"})) {
-			if (out.options != nullptr) {
-				pfree(out.options);
-				out.options = nullptr;
-			}
-			const char *json_value = (*value == '\0') ? "{}" : value;
-			Datum json_datum = DirectFunctionCall1(jsonb_in, CStringGetDatum(json_value));
-			out.options = DatumGetJsonbP(json_datum);
-		} else {
-			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-			                errmsg("unknown or unsupported option \"%s\" for duckdb foreign table; supported options "
-			                       "are: location, reader, format, options",
-			                       def->defname)));
-		}
-	}
-
-	if (out.reader.empty()) {
-		if (out.format.empty() || out.format == "parquet") {
-			out.reader = "read_parquet";
-			if (out.format.empty()) {
-				out.format = "parquet";
-			}
-		} else if (out.format == "csv") {
-			out.reader = "read_csv";
-		} else if (out.format == "json") {
-			out.reader = "read_json";
-		}
-	}
-}
-
-bool
-LoadForeignTableMetadata(Oid relid, ForeignTableMetadata &out) {
-	ForeignTable *ft = GetForeignTable(relid);
-	if (ft == nullptr) {
-		return false;
-	}
-
-	PopulateMetadataFromOptions(ft->options, out);
-
-	if (out.reader.empty() || out.location.empty()) {
-		return false;
-	}
-
-	return true;
 }
 
 } // namespace
@@ -229,119 +117,81 @@ ForeignTableServerName() {
 	return DUCKDB_FOREIGN_SERVER_NAME;
 }
 
-std::string
-BuildForeignTableFunctionCall(const char *reader, const char *location, void *raw_options) {
-	Jsonb *options = (Jsonb *)raw_options;
-	char *quoted_location = quote_literal_cstr(location);
-	std::ostringstream oss;
-	oss << reader << '(' << quoted_location;
-	pfree(quoted_location);
-	AppendDuckdbOptions(oss, options);
-	oss << ')';
-	return oss.str();
-}
-
-bool
-EnsureForeignTableLoaded(Oid relid) {
-	if (!OidIsValid(relid)) {
-		return false;
-	}
-
-	if (loaded_foreign_tables.find(relid) != loaded_foreign_tables.end()) {
-		return true;
-	}
-
-	if (!pgduckdb_is_foreign_relation(relid)) {
-		return false;
-	}
-
-	ForeignTableMetadata metadata;
-	if (!LoadForeignTableMetadata(relid, metadata)) {
-		return false;
-	}
-
-	Relation rel = RelationIdGetRelation(relid);
-	if (rel == nullptr) {
-		if (metadata.options) {
-			pfree(metadata.options);
-		}
-		return false;
-	}
-
-	const char *postgres_schema_name = nullptr;
-#if PG_VERSION_NUM >= 140000
-	postgres_schema_name = get_namespace_name_or_temp(rel->rd_rel->relnamespace);
-#else
-	postgres_schema_name = get_namespace_name(rel->rd_rel->relnamespace);
-#endif
-	const char *relname = RelationGetRelationName(rel);
-	RelationClose(rel);
-	const char *duckdb_schema_name = pgduckdb_db_and_schema_string(postgres_schema_name, "duckdb", true);
-
-	// Construct the qualified view name using duckdb schema (not postgres schema)
-	char *qualified_view_name = psprintf("%s.%s", duckdb_schema_name, quote_identifier(relname));
-	std::string schema_query = std::string("CREATE SCHEMA IF NOT EXISTS ") + duckdb_schema_name + ";";
-	std::string function_call =
-	    BuildForeignTableFunctionCall(metadata.reader.c_str(), metadata.location.c_str(), metadata.options);
-	std::string view_query =
-	    std::string("CREATE OR REPLACE VIEW ") + qualified_view_name + " AS SELECT * FROM " + function_call;
-
-	if (metadata.options) {
-		pfree(metadata.options);
-	}
-	pfree(qualified_view_name);
-	pfree((void *)duckdb_schema_name);
-
-	auto connection = DuckDBManager::GetConnection();
-	elog(DEBUG2, "Creating DuckDB schema: %s", schema_query.c_str());
-	DuckDBQueryOrThrow(*connection, schema_query);
-	elog(DEBUG2, "Creating DuckDB view: %s", view_query.c_str());
-	DuckDBQueryOrThrow(*connection, view_query);
-
-	loaded_foreign_tables.insert(relid);
-	return true;
-}
-
-void
-UnloadedForeignTable(Oid relid) {
-	loaded_foreign_tables.erase(relid);
-}
-
-void
-ResetForeignTableCache() {
-	loaded_foreign_tables.clear();
-}
-
-bool
-IsForeignTableLoaded(Oid relid) {
-	return loaded_foreign_tables.find(relid) != loaded_foreign_tables.end();
-}
-
 bool
 pgduckdb_is_foreign_relation(Oid relation_oid) {
-	if (!OidIsValid(relation_oid)) {
+	if (!OidIsValid(relation_oid) || get_rel_relkind(relation_oid) != RELKIND_FOREIGN_TABLE) {
 		return false;
 	}
 
-	Relation rel = RelationIdGetRelation(relation_oid);
-	if (rel == nullptr) {
-		return false;
-	}
+	ForeignTable *foreign_table = GetForeignTable(relation_oid);
+	ForeignServer *server = GetForeignServer(foreign_table->serverid);
+	return strcmp(server->servername, DUCKDB_FOREIGN_SERVER_NAME) == 0;
+}
 
-	bool is_foreign = false;
-	if (rel->rd_rel->relkind == RELKIND_FOREIGN_TABLE) {
-		ForeignTable *ft = GetForeignTable(relation_oid);
-		if (ft != nullptr) {
-			ForeignServer *server = GetForeignServer(ft->serverid);
-			if (server != nullptr && server->servername != nullptr &&
-			    strcmp(server->servername, DUCKDB_FOREIGN_SERVER_NAME) == 0) {
-				is_foreign = true;
-			}
+bool
+IsSupportedForeignTableReader(const char *reader) {
+	return strcmp(reader, "read_parquet") == 0 || strcmp(reader, "read_csv") == 0 || strcmp(reader, "read_json") == 0;
+}
+
+const char *
+ForeignTableReaderForFormat(const char *format) {
+	if (format == nullptr || pg_strcasecmp(format, "parquet") == 0) {
+		return "read_parquet";
+	} else if (pg_strcasecmp(format, "csv") == 0) {
+		return "read_csv";
+	} else if (pg_strcasecmp(format, "json") == 0) {
+		return "read_json";
+	}
+	return nullptr;
+}
+
+char *
+BuildForeignTableFunctionCall(const char *reader, const char *location, void *options) {
+	StringInfoData buf;
+	initStringInfo(&buf);
+	appendStringInfo(&buf, "%s(%s", reader, quote_literal_cstr(location));
+	AppendDuckdbOptions(&buf, (Jsonb *)options);
+	appendStringInfoChar(&buf, ')');
+	return buf.data;
+}
+
+char *
+ForeignTableFunctionCall(Oid relation_oid) {
+	ForeignTable *foreign_table = GetForeignTable(relation_oid);
+	const char *reader = nullptr;
+	const char *location = nullptr;
+	const char *format = nullptr;
+	Jsonb *options = nullptr;
+
+	foreach_node(DefElem, def, foreign_table->options) {
+		const char *value = defGetString(def);
+		if (strcmp(def->defname, "location") == 0) {
+			location = value;
+		} else if (strcmp(def->defname, "reader") == 0) {
+			reader = value;
+		} else if (strcmp(def->defname, "format") == 0) {
+			format = value;
+		} else if (strcmp(def->defname, "options") == 0) {
+			const char *json_value = (*value == '\0') ? "{}" : value;
+			options = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(json_value)));
 		}
 	}
 
-	RelationClose(rel);
-	return is_foreign;
+	if (reader == nullptr) {
+		reader = ForeignTableReaderForFormat(format);
+	}
+
+	/*
+	 * The reader ends up in the query as is, so only use the ones we know. The
+	 * FDW validator checks this already when the options are set.
+	 */
+	if (location == nullptr || reader == nullptr || !IsSupportedForeignTableReader(reader)) {
+		ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+		                errmsg("DuckDB foreign table \"%s\" does not have a valid location and reader",
+		                       get_rel_name(relation_oid))));
+	}
+
+	return BuildForeignTableFunctionCall(reader, location, options);
 }
 
 } // namespace pgduckdb

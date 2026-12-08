@@ -81,15 +81,6 @@ ContainsDuckdbTables(List *rte_list) {
 	return false;
 }
 
-static void
-LoadDuckdbForeignTables(List *rte_list) {
-	foreach_node(RangeTblEntry, rte, rte_list) {
-		if (pgduckdb::pgduckdb_is_foreign_relation(rte->relid)) {
-			pgduckdb::EnsureForeignTableLoaded(rte->relid);
-		}
-	}
-}
-
 static bool
 ContainsDuckdbItems(Node *node, void *context) {
 	if (node == NULL)
@@ -125,33 +116,6 @@ ContainsDuckdbItems(Node *node, void *context) {
 	return expression_tree_walker(node, ContainsDuckdbItems, context);
 #else
 	return expression_tree_walker(node, (bool (*)())((void *)ContainsDuckdbItems), context);
-#endif
-}
-
-/*
- * Tree walker to ensure all duckdb foreign tables in the query are loaded into DuckDB.
- * This traverses the query tree and loads any foreign tables found in range tables.
- */
-static Node *
-LoadForeignTablesWalker(Node *node, void *context) {
-	if (node == NULL)
-		return node;
-
-	if (IsA(node, Query)) {
-		Query *query = castNode(Query, node);
-		LoadDuckdbForeignTables(query->rtable);
-#if PG_VERSION_NUM >= 160000
-		query_tree_mutator(query, LoadForeignTablesWalker, context, 0);
-#else
-		query_tree_mutator(query, (Node * (*)())((void *)LoadForeignTablesWalker), context, 0);
-#endif
-		return node;
-	}
-
-#if PG_VERSION_NUM >= 160000
-	return expression_tree_mutator(node, LoadForeignTablesWalker, context);
-#else
-	return expression_tree_mutator(node, (Node * (*)())((void *)LoadForeignTablesWalker), context);
 #endif
 }
 
@@ -266,6 +230,10 @@ IsAllowedStatement(Query *query, bool throw_error) {
 	if (query->commandType != CMD_SELECT) {
 		if (query->rtable != NULL) {
 			RangeTblEntry *resultRte = list_nth_node(RangeTblEntry, query->rtable, query->resultRelation - 1);
+			if (pgduckdb::pgduckdb_is_foreign_relation(resultRte->relid)) {
+				elog(elevel, "DuckDB foreign tables are read-only");
+				return false;
+			}
 			if (!pgduckdb::IsDuckdbTable(resultRte->relid) && !IsAllowedPostgresInsert(query, throw_error)) {
 				return false;
 			}
@@ -305,7 +273,6 @@ DuckdbPlannerHook_Cpp(Query *parse, const char *query_string, int cursor_options
 #endif
 	if (pgduckdb::IsExtensionRegistered()) {
 		if (pgduckdb::NeedsDuckdbExecution(parse)) {
-			::LoadForeignTablesWalker((Node *)parse, NULL);
 			pgduckdb::TriggerActivity();
 			pgduckdb::IsAllowedStatement(parse, true);
 

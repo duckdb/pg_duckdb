@@ -872,7 +872,7 @@ DuckdbHandleDDLPre(PlannedStmt *pstmt, const char *query_string) {
 			if (pgduckdb::IsDuckdbSchemaName(stmt->newname)) {
 				elog(ERROR, "Changing a schema to a ddb$ schema is currently not supported");
 			}
-		} else if (stmt->renameType == OBJECT_TABLE || stmt->renameType == OBJECT_FOREIGN_TABLE ||
+		} else if (stmt->renameType == OBJECT_TABLE ||
 		           (stmt->renameType == OBJECT_COLUMN && stmt->relationType == OBJECT_TABLE)) {
 			Oid relation_oid = RangeVarGetRelid(stmt->relation, AccessExclusiveLock, true);
 			if (relation_oid == InvalidOid) {
@@ -887,7 +887,7 @@ DuckdbHandleDDLPre(PlannedStmt *pstmt, const char *query_string) {
 				return DuckdbHandleRenameViewPre(stmt);
 			}
 
-			if (pgduckdb::IsDuckdbTable(rel) || pgduckdb::pgduckdb_is_foreign_relation(relation_oid)) {
+			if (pgduckdb::IsDuckdbTable(rel)) {
 				if (pgduckdb::top_level_duckdb_ddl_type != pgduckdb::DDLType::NONE) {
 					ereport(ERROR, (errcode(ERRCODE_INVALID_TABLE_DEFINITION),
 					                errmsg("Only one DuckDB %s can be renamed in a single statement",
@@ -1211,7 +1211,7 @@ DuckdbHandleViewStmtPre(Node *parsetree, PlannedStmt *pstmt, const char *query_s
 	/* END OF COPIED LOGIC */
 
 	char *duckdb_query_string = pgduckdb_get_querydef((Query *)copyObjectImpl(viewParse));
-	List *db_and_schema = pgduckdb_db_and_schema(schema_name, "duckdb", false);
+	List *db_and_schema = pgduckdb_db_and_schema(schema_name, "duckdb");
 
 	char *duckdb_db = (char *)linitial(db_and_schema);
 	char *duckdb_schema = (char *)lsecond(db_and_schema);
@@ -1245,7 +1245,7 @@ DuckdbHandleViewStmtPost(Node *parsetree) {
 	auto default_db = pgduckdb::DuckDBManager::Get().GetDefaultDBName();
 	char *postgres_schema_name = get_namespace_name(rel->rd_rel->relnamespace);
 
-	const char *duckdb_db = (const char *)linitial(pgduckdb_db_and_schema(postgres_schema_name, "duckdb", false));
+	const char *duckdb_db = (const char *)linitial(pgduckdb_db_and_schema(postgres_schema_name, "duckdb"));
 	relation_close(rel, NoLock);
 
 	Oid arg_types[] = {OIDOID, TEXTOID, TEXTOID, TEXTOID};
@@ -1607,7 +1607,7 @@ DECLARE_PG_FUNCTION(duckdb_create_table_trigger) {
 		Oid saved_userid;
 		int sec_context;
 		const char *postgres_schema_name = get_namespace_name_or_temp(get_rel_namespace(relid));
-		const char *duckdb_db = (const char *)linitial(pgduckdb_db_and_schema(postgres_schema_name, "duckdb", false));
+		const char *duckdb_db = (const char *)linitial(pgduckdb_db_and_schema(postgres_schema_name, "duckdb"));
 		auto default_db = pgduckdb::DuckDBManager::Get().GetDefaultDBName();
 
 		Oid arg_types[] = {OIDOID, TEXTOID, TEXTOID, TEXTOID};
@@ -1776,7 +1776,7 @@ DECLARE_PG_FUNCTION(duckdb_drop_trigger) {
 	 * want to start allowing this than it is to start disallowing it.
 	 */
 	int ret = SPI_exec(R"(
-		SELECT count(*)::bigint, (count(*) FILTER (WHERE object_type IN ('table', 'foreign table', 'view')))::bigint
+		SELECT count(*)::bigint, (count(*) FILTER (WHERE object_type IN ('table', 'view')))::bigint
 		FROM pg_catalog.pg_event_trigger_dropped_objects()
 		WHERE object_type NOT IN ('type', 'sequence', 'table constraint', 'index', 'default value', 'trigger', 'toast table', 'rule')
 	)",
@@ -1839,10 +1839,10 @@ DECLARE_PG_FUNCTION(duckdb_drop_trigger) {
 		USING (
 			SELECT objid, schema_name, object_name, object_type
 			FROM pg_catalog.pg_event_trigger_dropped_objects()
-			WHERE object_type in ('table', 'foreign table', 'view')
+			WHERE object_type in ('table', 'view')
 		) objs
 		WHERE relid = objid
-		RETURNING objs.objid, objs.schema_name, objs.object_name, objs.object_type
+		RETURNING objs.schema_name, objs.object_name, objs.object_type
 		)",
 	               0);
 	pgduckdb::pg::SetForceAllowWrites(false);
@@ -1877,38 +1877,25 @@ DECLARE_PG_FUNCTION(duckdb_drop_trigger) {
 	 * actually cause the tables to be dropped in MotherDuck as well, even if
 	 * the DROP is only meant to replace the existing Postgres shell table with
 	 * a new version.
-	 *
-	 * Foreign tables are dropped from DuckDB regardless of MotherDuck state.
 	 */
-	for (uint64_t proc = 0; proc < SPI_processed; ++proc) {
-		HeapTuple tuple = SPI_tuptable->vals[proc];
-
-		bool isnull;
-		Oid relid = DatumGetObjectId(SPI_getbinval(tuple, SPI_tuptable->tupdesc, 1, &isnull));
-		Assert(!isnull);
-		bool local_is_foreign = pgduckdb::pgduckdb_is_foreign_relation(relid);
-		bool should_drop_in_duckdb =
-		    !pgduckdb::doing_motherduck_sync && (pgduckdb::IsMotherDuckEnabled() || local_is_foreign);
-
-		if (should_drop_in_duckdb) {
+	if (pgduckdb::IsMotherDuckEnabled() && !pgduckdb::doing_motherduck_sync) {
+		for (uint64_t proc = 0; proc < SPI_processed; ++proc) {
 			if (!connection) {
 				/* We're going to run multiple queries in DuckDB, so we need to
 				 * start a transaction to ensure ACID guarantees hold. */
 				connection = pgduckdb::DuckDBManager::GetConnection(true);
 			}
-			char *postgres_schema_name = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 2);
-			char *table_name = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 3);
-			char *object_type = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 4);
-			char *drop_query = psprintf("DROP %s IF EXISTS %s.%s", local_is_foreign ? "view" : object_type,
-			                            pgduckdb_db_and_schema_string(postgres_schema_name, "duckdb", local_is_foreign),
-			                            quote_identifier(table_name));
+			HeapTuple tuple = SPI_tuptable->vals[proc];
+
+			char *postgres_schema_name = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 1);
+			char *table_name = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 2);
+			char *object_type = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 3);
+			char *drop_query =
+			    psprintf("DROP %s IF EXISTS %s.%s", object_type,
+			             pgduckdb_db_and_schema_string(postgres_schema_name, "duckdb"), quote_identifier(table_name));
 			pgduckdb::DuckDBQueryOrThrow(*connection, drop_query);
 
 			deleted_duckdb_relations++;
-		}
-
-		if (local_is_foreign) {
-			pgduckdb::UnloadedForeignTable(relid);
 		}
 	}
 
@@ -1950,7 +1937,6 @@ DECLARE_PG_FUNCTION(duckdb_drop_trigger) {
 		pgduckdb::DuckDBQueryOrThrow(*connection,
 		                             std::string("DROP TABLE IF EXISTS pg_temp.main.") + quote_identifier(table_name));
 		pgduckdb::UnregisterDuckdbTempTable(relid);
-		pgduckdb::UnloadedForeignTable(relid);
 		deleted_duckdb_relations++;
 	}
 
@@ -2046,15 +2032,7 @@ DECLARE_PG_FUNCTION(duckdb_alter_table_trigger) {
 		WHERE cmds.object_type in ('table', 'table column')
 		AND pg_class.relam != (SELECT oid FROM pg_am WHERE amname = 'duckdb')
 		AND pg_class.relpersistence = 't'
-		UNION ALL
-		SELECT objid as relid, false AS needs_to_check_temporary_set
-		FROM pg_catalog.pg_event_trigger_ddl_commands() cmds
-		JOIN pg_catalog.pg_foreign_table ft
-		ON cmds.objid = ft.ftrelid
-		JOIN pg_catalog.pg_foreign_server fs
-		ON ft.ftserver = fs.oid
-		WHERE cmds.object_type in ('foreign table', 'foreign table column')
-		AND fs.srvname = ')" DUCKDB_FOREIGN_SERVER_NAME "'",
+		)",
 	                   0);
 
 	/* Revert back to original privileges */
@@ -2114,18 +2092,9 @@ DECLARE_PG_FUNCTION(duckdb_alter_table_trigger) {
 		alter_table_stmt_string = pgduckdb_get_alter_tabledef(relid, alter_table_stmt);
 	} else if (IsA(trigdata->parsetree, RenameStmt)) {
 		RenameStmt *rename_stmt = (RenameStmt *)trigdata->parsetree;
-		if ((rename_stmt->renameType == OBJECT_TABLE || rename_stmt->renameType == OBJECT_FOREIGN_TABLE) &&
-		    pgduckdb::pgduckdb_is_foreign_relation(relid) && !pgduckdb::IsForeignTableLoaded(relid)) {
-			alter_table_stmt_string = nullptr;
-		} else {
-			alter_table_stmt_string = pgduckdb_get_rename_relationdef(relid, rename_stmt);
-		}
+		alter_table_stmt_string = pgduckdb_get_rename_relationdef(relid, rename_stmt);
 	} else {
 		elog(ERROR, "Unexpected parsetree type: %d", nodeTag(trigdata->parsetree));
-	}
-
-	if (!alter_table_stmt_string) {
-		PG_RETURN_NULL();
 	}
 
 	elog(DEBUG1, "Executing: %s", alter_table_stmt_string);
