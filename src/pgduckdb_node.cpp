@@ -11,6 +11,7 @@
 #include "pgduckdb/pgduckdb_utils.hpp"
 #include "pgduckdb/vendor/pg_explain.hpp"
 #include "pgduckdb/pg/explain.hpp"
+#include "pgduckdb/pg/interrupts.hpp"
 
 extern "C" {
 #include "postgres.h"
@@ -262,6 +263,13 @@ FetchChunk(DuckdbScanState *state) {
 		if (result_state == duckdb::QueryResultState::EXECUTION_ERROR) {
 			stream.GetErrorObject().Throw();
 		}
+		if (pgduckdb::pg::QueryInterruptPending(true)) {
+			// The next chunk can take arbitrarily long, and Postgres only checks for interrupts once it gets a row.
+			// Stop the query and clean up before raising the error: when the backend is terminated, the process exits
+			// there.
+			ReleaseDuckdbResources(state);
+			pgduckdb::ThrowQueryInterrupt("FetchChunk");
+		}
 		stream.ExecuteTask();
 	}
 }
@@ -330,7 +338,9 @@ ExecuteQuery(DuckdbScanState *state) {
 				break;
 			}
 
-			if (QueryCancelPending) {
+			// Postgres does not get to check for interrupts while DuckDB executes the query. So check here whether the
+			// query was cancelled or the backend terminated, in between the DuckDB tasks that this thread runs.
+			if (pgduckdb::pg::QueryInterruptPending(true)) {
 				// CancelTasks() below waits for all tasks, so the ones that wait for this thread have to give up
 				dispatch_scope->StopAccepting();
 				auto &connection = state->duckdb_connection;
@@ -356,10 +366,10 @@ ExecuteQuery(DuckdbScanState *state) {
 					pending->Close();
 				} catch (std::exception &ex) {
 				}
-				// Raise the Postgres error of the cancel request. It tells why the query was cancelled (user request,
-				// statement or lock timeout), like a cancel that arrives while a Postgres scan runs Postgres code.
-				pgduckdb::RunPostgresOnMainThread("ExecuteQuery", []() { ProcessInterrupts(); });
-				throw duckdb::Exception(duckdb::ExceptionType::EXECUTOR, "Query cancelled");
+				// Raise the Postgres error of the interrupt. It tells why the query was cancelled (user request,
+				// statement or lock timeout), like a cancel that arrives while a Postgres scan runs Postgres code. When
+				// the backend is terminated, the process exits there.
+				pgduckdb::ThrowQueryInterrupt("ExecuteQuery");
 			}
 		}
 
@@ -402,8 +412,9 @@ ExecuteQuery(DuckdbScanState *state) {
 /*
  * Holds off query cancel interrupts while DuckDB is executing the query, or
  * while we're converting or cleaning up its results. A cancel request is
- * instead detected by polling QueryCancelPending in ExecuteQuery, which
- * interrupts DuckDB and then raises the error.
+ * instead detected by polling for it in ExecuteQuery and FetchChunk (see
+ * pg::QueryInterruptPending), which stop the DuckDB query and then raise the
+ * error.
  *
  * This is deliberately scoped to our own CustomScan callbacks and not held
  * from BeginCustomScan to EndCustomScan. In between, Postgres runs the parent

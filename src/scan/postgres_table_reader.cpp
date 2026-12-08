@@ -3,6 +3,7 @@
 #include "pgduckdb/pgduckdb_utils.hpp"
 #include "pgduckdb/pgduckdb_guc.hpp"
 #include "pgduckdb/pgduckdb_hooks.hpp"
+#include "pgduckdb/pg/interrupts.hpp"
 #include "pgduckdb/utility/main_thread_dispatcher.hpp"
 
 extern "C" {
@@ -27,7 +28,6 @@ extern "C" {
 #include "utils/snapmgr.h"
 #include "utils/wait_event.h"
 #include "storage/latch.h"
-#include "storage/proc.h" // TransactionTimeout
 #if PG_VERSION_NUM >= 190000
 #include "storage/waiteventset.h"
 #endif
@@ -503,30 +503,6 @@ PostgresTableReader::GetNextMinimalWorkerTuple(ByteBuffer &minimal_tuples, std::
 	return true;
 }
 
-/*
- * Whether an interrupt is pending that ProcessInterrupts() turns into an error, before it gets to the messages of
- * the parallel workers: termination, a cancel request that isn't held off (also for statement_timeout and
- * lock_timeout), and transaction_timeout.
- *
- * The wait for the tuples of the parallel workers handles these, otherwise it could wait forever, e.g. for a worker
- * that waits for a lock. Unlike Gather, it doesn't process the messages of the parallel workers: an error of a worker
- * would then fail the query even when DuckDB doesn't need more rows (e.g. for a LIMIT), and processing them clears
- * ParallelMessagePending, so that the cleanup could miss that a worker exited. Their errors are raised when the scan
- * is cleaned up (see CleanupUnsafe).
- */
-static bool
-InterruptEndsWait() {
-	if (ProcDiePending || (QueryCancelPending && QueryCancelHoldoffCount == 0)) {
-		return true;
-	}
-#if PG_VERSION_NUM >= 170000
-	if (TransactionTimeoutPending && TransactionTimeout > 0) {
-		return true;
-	}
-#endif
-	return false;
-}
-
 MinimalTuple
 PostgresTableReader::GetNextWorkerTuple() {
 	int nvisited = 0;
@@ -572,7 +548,15 @@ PostgresTableReader::GetNextWorkerTuple() {
 			WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH, 0, PG_WAIT_EXTENSION);
 			/* No need to use PostgresFunctionGuard here, because ResetLatch is a trivial function */
 			ResetLatch(MyLatch);
-			if (InterruptEndsWait()) {
+			/*
+			 * Process an interrupt that ends the query (termination, a cancel request, a timeout), otherwise this could
+			 * wait forever, e.g. for a worker that waits for a lock. ProcessInterrupts() raises its error before it
+			 * gets to the messages of the parallel workers. Unlike Gather, we don't process those here: an error of a
+			 * worker would then fail the query even when DuckDB doesn't need more rows (e.g. for a LIMIT), and
+			 * processing them clears ParallelMessagePending, so that the cleanup could miss that a worker exited. Their
+			 * errors are raised when the scan is cleaned up (see CleanupUnsafe).
+			 */
+			if (pg::QueryInterruptPending()) {
 				CHECK_FOR_INTERRUPTS();
 			}
 			nvisited = 0;
