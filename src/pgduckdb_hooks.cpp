@@ -20,8 +20,10 @@ extern "C" {
 #include "tcop/pquery.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
+#include "utils/lsyscache.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/planner.h"
+#include "parser/analyze.h"
 }
 
 #include "pgduckdb/pgduckdb.h"
@@ -35,13 +37,17 @@ extern "C" {
 #include "pgduckdb/vendor/pg_list.hpp"
 #include "pgduckdb/pgduckdb_foreign_tables.hpp"
 #include "pgduckdb/pgduckdb_node.hpp"
+#include "pgduckdb/pgduckdb_secret_redact.hpp"
 #include "pgduckdb/utility/cpp_wrapper.hpp"
 
 static planner_hook_type prev_planner_hook = NULL;
+/* Set while PlanPostgresQuery plans a query, see there */
+static bool planning_postgres_query = false;
 static ExecutorStart_hook_type prev_executor_start_hook = NULL;
 static ExecutorFinish_hook_type prev_executor_finish_hook = NULL;
 static ExplainOneQuery_hook_type prev_explain_one_query_hook = NULL;
 static emit_log_hook_type prev_emit_log_hook = NULL;
+static post_parse_analyze_hook_type prev_post_parse_analyze_hook = NULL;
 
 static bool
 ContainsCatalogTable(List *rtes) {
@@ -66,17 +72,9 @@ ContainsCatalogTable(List *rtes) {
 }
 
 static bool
-IsDuckdbTable(Oid relid) {
-	if (pgduckdb::DuckdbTableAmGetName(relid) != nullptr) {
-		return true;
-	}
-	return pgduckdb::pgduckdb_is_foreign_relation(relid);
-}
-
-static bool
 ContainsDuckdbTables(List *rte_list) {
 	foreach_node(RangeTblEntry, rte, rte_list) {
-		if (IsDuckdbTable(rte->relid)) {
+		if (pgduckdb::IsDuckdbTable(rte->relid)) {
 			return true;
 		}
 	}
@@ -194,7 +192,12 @@ ContainsPostgresTable(Node *node, void *context) {
 			if (rte->relid == InvalidOid) {
 				continue;
 			}
-			if (!::IsDuckdbTable(rte->relid)) {
+			char relkind = get_rel_relkind(rte->relid);
+			if (relkind == RELKIND_VIEW) {
+				/* Any tables referenced in the view will also be in the rtable */
+				continue;
+			}
+			if (!pgduckdb::IsDuckdbTable(rte->relid)) {
 				return true;
 			}
 		}
@@ -263,12 +266,10 @@ IsAllowedStatement(Query *query, bool throw_error) {
 	if (query->commandType != CMD_SELECT) {
 		if (query->rtable != NULL) {
 			RangeTblEntry *resultRte = list_nth_node(RangeTblEntry, query->rtable, query->resultRelation - 1);
-			if (!::IsDuckdbTable(resultRte->relid)) {
-				elog(elevel, "DuckDB does not support modififying Postgres tables");
+			if (!pgduckdb::IsDuckdbTable(resultRte->relid) && !IsAllowedPostgresInsert(query, throw_error)) {
 				return false;
 			}
 		}
-
 		if (pgduckdb::DidDisallowedMixedWrites()) {
 			elog(elevel, "Writing to DuckDB and Postgres tables in the same transaction block is not supported");
 			return false;
@@ -296,7 +297,12 @@ IsAllowedStatement(Query *query, bool throw_error) {
 } // namespace pgduckdb
 
 static PlannedStmt *
+#if PG_VERSION_NUM >= 190000
+DuckdbPlannerHook_Cpp(Query *parse, const char *query_string, int cursor_options, ParamListInfo bound_params,
+                      ExplainState *es) {
+#else
 DuckdbPlannerHook_Cpp(Query *parse, const char *query_string, int cursor_options, ParamListInfo bound_params) {
+#endif
 	if (pgduckdb::IsExtensionRegistered()) {
 		if (pgduckdb::NeedsDuckdbExecution(parse)) {
 			::LoadForeignTablesWalker((Node *)parse, NULL);
@@ -327,15 +333,65 @@ DuckdbPlannerHook_Cpp(Query *parse, const char *query_string, int cursor_options
 
 	pgduckdb::MarkStatementNotTopLevel();
 
+#if PG_VERSION_NUM >= 190000
+	return prev_planner_hook(parse, query_string, cursor_options, bound_params, es);
+#else
 	return prev_planner_hook(parse, query_string, cursor_options, bound_params);
+#endif
 }
 
 static PlannedStmt *
+#if PG_VERSION_NUM >= 190000
+DuckdbPlannerHook(Query *parse, const char *query_string, int cursor_options, ParamListInfo bound_params,
+                  ExplainState *es) {
+	if (planning_postgres_query) {
+		return prev_planner_hook(parse, query_string, cursor_options, bound_params, es);
+	}
+	return InvokeCPPFunc(DuckdbPlannerHook_Cpp, parse, query_string, cursor_options, bound_params, es);
+}
+#else
 DuckdbPlannerHook(Query *parse, const char *query_string, int cursor_options, ParamListInfo bound_params) {
+	if (planning_postgres_query) {
+		return prev_planner_hook(parse, query_string, cursor_options, bound_params);
+	}
 	return InvokeCPPFunc(DuckdbPlannerHook_Cpp, parse, query_string, cursor_options, bound_params);
 }
+#endif
 
-bool
+namespace pgduckdb {
+
+/*
+ * Plans a query that pg_duckdb runs with Postgres itself, e.g. the scan of a
+ * Postgres table for DuckDB. This has to go through the planner hooks of other
+ * extensions, because they can rely on being called for every query that is
+ * planned. TimescaleDB for example crashes otherwise, because its planner hook
+ * sets up the state that its other planner callbacks use (#1056). Our own
+ * planner hook passes such queries on without considering DuckDB execution.
+ */
+PlannedStmt *
+PlanPostgresQuery(Query *query, const char *query_string, int cursor_options, ParamListInfo bound_params) {
+	bool prev_planning_postgres_query = planning_postgres_query;
+	PlannedStmt *planned_stmt = nullptr;
+	planning_postgres_query = true;
+	PG_TRY();
+	{
+#if PG_VERSION_NUM >= 190000
+		planned_stmt = planner(query, query_string, cursor_options, bound_params, nullptr);
+#else
+		planned_stmt = planner(query, query_string, cursor_options, bound_params);
+#endif
+	}
+	PG_FINALLY();
+	{
+		planning_postgres_query = prev_planning_postgres_query;
+	}
+	PG_END_TRY();
+	return planned_stmt;
+}
+
+} // namespace pgduckdb
+
+static bool
 IsDuckdbPlan(PlannedStmt *stmt) {
 	Plan *plan = stmt->planTree;
 	if (!plan) {
@@ -443,7 +499,7 @@ DuckdbExecutorFinishHook(QueryDesc *queryDesc) {
 	InvokeCPPFunc(DuckdbExecutorFinishHook_Cpp, queryDesc);
 }
 
-void
+static void
 DuckdbExplainOneQueryHook(Query *query, int cursorOptions, IntoClause *into, ExplainState *es, const char *queryString,
                           ParamListInfo params, QueryEnvironment *queryEnv) {
 	/*
@@ -479,7 +535,9 @@ static bool
 ContainsDuckdbRowReturningFunction(const char *query_string) {
 	return strstr(query_string, "read_parquet") || strstr(query_string, "read_csv") ||
 	       strstr(query_string, "read_json") || strstr(query_string, "delta_scan") ||
-	       strstr(query_string, "iceberg_scan") || strstr(query_string, "duckdb.query");
+	       strstr(query_string, "iceberg_scan") || strstr(query_string, "read_vortex") ||
+	       strstr(query_string, "read_text") || strstr(query_string, "read_blob") ||
+	       strstr(query_string, "duckdb.query");
 }
 
 static void
@@ -487,6 +545,8 @@ DuckdbEmitLogHook(ErrorData *edata) {
 	if (prev_emit_log_hook) {
 		prev_emit_log_hook(edata);
 	}
+
+	pgduckdb::RedactSecretsInLogMessage(edata);
 
 	if (edata->elevel == ERROR && edata->sqlerrcode == ERRCODE_UNDEFINED_COLUMN && pgduckdb::IsExtensionRegistered()) {
 		if (ContainsDuckdbRowReturningFunction(debug_query_string)) {
@@ -527,6 +587,29 @@ DuckdbEmitLogHook(ErrorData *edata) {
 	}
 }
 
+#if PG_VERSION_NUM >= 190000
+typedef const JumbleState *JumbleStateArg;
+#else
+typedef JumbleState *JumbleStateArg;
+#endif
+
+static void
+DuckdbPostParseAnalyzeHook(ParseState *pstate, Query *query, JumbleStateArg jstate) {
+	if (prev_post_parse_analyze_hook) {
+		prev_post_parse_analyze_hook(pstate, query, jstate);
+	}
+
+	/*
+	 * pg_stat_statements stores the text of utility statements as is, so it
+	 * would store the secrets of a USER MAPPING. It skips statements without
+	 * a query id. Like the log redaction, this can be disabled with
+	 * duckdb.allow_unredacted_secrets.
+	 */
+	if (!pgduckdb::duckdb_allow_unredacted_secrets && pgduckdb::IsSecretUtilityStatement(query)) {
+		query->queryId = 0;
+	}
+}
+
 void
 DuckdbInitHooks(void) {
 	prev_planner_hook = planner_hook ? planner_hook : standard_planner;
@@ -543,6 +626,9 @@ DuckdbInitHooks(void) {
 
 	prev_emit_log_hook = emit_log_hook ? emit_log_hook : NULL;
 	emit_log_hook = DuckdbEmitLogHook;
+
+	prev_post_parse_analyze_hook = post_parse_analyze_hook;
+	post_parse_analyze_hook = DuckdbPostParseAnalyzeHook;
 
 	DuckdbInitUtilityHook();
 }

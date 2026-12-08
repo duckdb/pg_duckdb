@@ -43,13 +43,13 @@ ERROR:  (PGDuckDB/CreatePlan) Prepared query returned an error: Catalog Error: S
 Did you mean "list_sem"?
 
 LINE 1: SELECT (r.a ~ similar_to_escape('%b%'::text)) AS "?column?" FROM system...
-                      ^
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 select r['a'] NOT SIMILAR TO '%b%' from duckdb.query($$ SELECT 'abc' a $$) r;
 ERROR:  (PGDuckDB/CreatePlan) Prepared query returned an error: Catalog Error: Scalar Function with name similar_to_escape does not exist!
 Did you mean "list_sem"?
 
 LINE 1: SELECT (r.a !~ similar_to_escape('%b%'::text)) AS "?column?" FROM system...
-                       ^
+                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 select length(r['a']) from duckdb.query($$ SELECT 'abc' a $$) r;
  length 
 --------
@@ -69,9 +69,9 @@ select regexp_replace(r['a'], 'A', 'x', 'i') from duckdb.query($$ SELECT 'abc' a
 (1 row)
 
 select date_trunc('year', r['ts']) from duckdb.query($$ SELECT '2024-08-04 12:34:56'::timestamp ts $$) r;
- date_trunc 
-------------
- 01-01-2024
+        date_trunc        
+--------------------------
+ Mon Jan 01 00:00:00 2024
 (1 row)
 
 select strptime('Wed, 1 January 1992 - 08:38:40 PM', '%a, %-d %B %Y - %I:%M:%S %p');

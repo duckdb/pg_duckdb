@@ -1,3 +1,115 @@
+# 1.2.2 (2026-11-23)
+
+## Added
+
+- Docker images (`19-v1.2.2`, `19-main`) and release packages for PostgreSQL 19. PGDG does not provide PostgreSQL 19 for EL 8, so the PostgreSQL 19 release packages are built on AlmaLinux 9 and need glibc 2.34 or newer, while the packages for PostgreSQL 14 to 18 still need glibc 2.28. ([#1148])
+
+## Fixed
+
+- Fix reading files over TLS, e.g. `https://`, `s3://`, `gcs://`, `r2://` and `hf://`, failing with "Cannot read a CA certificate bundle" for roles that are not superusers and not members of both `pg_read_server_files` and `pg_write_server_files`. Since DuckDB 2.0, `httpfs` reads the system CA certificate bundle through DuckDB's file system, which is disabled for these roles. The well-known CA bundle paths are now served read-only by a separate `PgDuckDBCACertificateFileSystem`, while the other local files stay blocked. This was a regression in 1.2.0. ([#1146], [#1147])
+
+[#1148]: https://github.com/duckdb/pg_duckdb/pull/1148
+[#1146]: https://github.com/duckdb/pg_duckdb/issues/1146
+[#1147]: https://github.com/duckdb/pg_duckdb/pull/1147
+
+# 1.2.1 (2026-11-20)
+
+## Added
+
+- Redact suspected secrets in statements written to the server log, and do not track `CREATE/ALTER USER MAPPING` statements in `pg_stat_statements`. The new `duckdb.allow_unredacted_secrets` setting disables this and enables DuckDB's own `allow_unredacted_secrets` option. ([#1121], [#1123])
+- Support nested fixed-length DuckDB `ARRAY` types, e.g. `INT[3][2]`. ([#1091])
+- Support `NUMERIC` query parameters. ([#1128])
+- Postgres queries planned by pg_duckdb now go through the planner hooks of other extensions, making pg_duckdb work together with Citus, Timescale and pgvector. `INSERT`s that are not planned as a plain `ModifyTable` (e.g. into Timescale hypertables) fall back to Postgres. ([#1142])
+
+## Changed
+
+- Update to DuckDB v2.0.1. ([#1144])
+- Falling back from a non-existent DuckDB function to a Postgres function with `duckdb.force_execution` enabled is logged as `DEBUG1` instead of `WARNING`. ([#1126])
+- Show descriptive errors for unsupported `PREPARE`/`EXECUTE` of queries that read DuckDB rows (instead of a crash on unpatched Postgres versions), `CREATE TABLE AS EXECUTE` and `INSERT` into tables with `INSTEAD` rules. ([#1130], [#1135], [#1136])
+
+## Fixed
+
+- Fix every later DuckDB query in a session failing with "connection has an open result" after a transaction or statement abort, e.g. a `ROLLBACK` with an unfinished cursor. ([#1141])
+- Fix `ON COMMIT DELETE ROWS` for DuckDB temp tables running in a separate DuckDB transaction, and a crash when such a table was dropped through `duckdb.raw_query`. ([#1134], [#1140])
+- Fix handling of interrupts, such as statement timeouts, in Postgres parts of a query above a DuckDB scan, e.g. while inserting rows returned by DuckDB. ([#1137])
+- Fix hangs and race conditions in Postgres table scans with parallel workers. ([#1132], [#1133], [#1139])
+- Fix a heap buffer over-read when reading tuples from Postgres parallel workers. ([#1119])
+- Fix duplicate plan node IDs in `INSERT INTO ... SELECT` plans. ([#1108])
+- Fix a crash when cancelling `COPY`. ([#974], [#1125])
+- Fix non-UTF-8 strings reaching DuckDB and causing internal errors. ([#1131])
+- Fix Postgres queries failing with `type "double" is only a shell` when DuckDB type names were pushed down. ([#1129])
+- Fix a use-after-free of the default values of `duckdb.temporary_directory` and `duckdb.extension_directory`, which made `pg_settings` return invalid UTF-8. ([#1127])
+
+[#1121]: https://github.com/duckdb/pg_duckdb/pull/1121
+[#1123]: https://github.com/duckdb/pg_duckdb/pull/1123
+[#1091]: https://github.com/duckdb/pg_duckdb/pull/1091
+[#1128]: https://github.com/duckdb/pg_duckdb/pull/1128
+[#1142]: https://github.com/duckdb/pg_duckdb/pull/1142
+[#1144]: https://github.com/duckdb/pg_duckdb/pull/1144
+[#1126]: https://github.com/duckdb/pg_duckdb/pull/1126
+[#1130]: https://github.com/duckdb/pg_duckdb/pull/1130
+[#1135]: https://github.com/duckdb/pg_duckdb/pull/1135
+[#1136]: https://github.com/duckdb/pg_duckdb/pull/1136
+[#1141]: https://github.com/duckdb/pg_duckdb/pull/1141
+[#1134]: https://github.com/duckdb/pg_duckdb/pull/1134
+[#1140]: https://github.com/duckdb/pg_duckdb/pull/1140
+[#1137]: https://github.com/duckdb/pg_duckdb/pull/1137
+[#1132]: https://github.com/duckdb/pg_duckdb/pull/1132
+[#1133]: https://github.com/duckdb/pg_duckdb/pull/1133
+[#1139]: https://github.com/duckdb/pg_duckdb/pull/1139
+[#1119]: https://github.com/duckdb/pg_duckdb/pull/1119
+[#1108]: https://github.com/duckdb/pg_duckdb/pull/1108
+[#974]: https://github.com/duckdb/pg_duckdb/issues/974
+[#1125]: https://github.com/duckdb/pg_duckdb/pull/1125
+[#1131]: https://github.com/duckdb/pg_duckdb/pull/1131
+[#1129]: https://github.com/duckdb/pg_duckdb/pull/1129
+[#1127]: https://github.com/duckdb/pg_duckdb/pull/1127
+
+# 1.2.0 (2026-11-02)
+
+## Added
+
+- Add support for PostgreSQL 19. ([#983], [#1106])
+- Add `read_vortex` function to read [Vortex](https://vortex.dev) files, also from an array of paths. ([#1038])
+- Add `read_text` and `read_blob` functions to read files as text or binary blobs. ([#1054])
+- Add `duckdb.allowed_directories` setting, a list of directories and URL prefixes that stay accessible when `duckdb.enable_external_access` is disabled. ([#1024])
+- Support `INSERT INTO ... SELECT ...` into Postgres tables where the `SELECT` is executed by DuckDB, e.g. to load data from `read_parquet` into a regular table. Columns selected with the `r['col']` syntax need an explicit cast to the column type. ([#688])
+- Add `duckdb.variant` type for DuckDB `VARIANT` values, and support the DuckDB v2 types `TIMESTAMP_TZ_NS` (as `timestamptz`), `TUPLE` (as `duckdb.struct`) and `NULL`. ([#1103])
+- Allow installing pg_duckdb in a schema other than `public` with `CREATE EXTENSION pg_duckdb SCHEMA ...`. The default is still `public`. ([#1023])
+- Publish prebuilt, statically linked Linux binaries for PostgreSQL 14 to 18 on x86_64 and aarch64 with each release. ([#1113])
+
+## Changed
+
+- Update to DuckDB v2.0.0. ([#1025], [#1103])
+- `iceberg_snapshots()` returns the additional columns `parent_id`, `operation` and `summary`. ([#1103])
+- `ALTER TABLE ... ADD COLUMN` with `NOT NULL` or `UNIQUE` is now supported for DuckDB tables. ([#1103])
+- The `httpfs` DuckDB extension is no longer built into the default (dynamically linked) build. DuckDB installs and loads it when a query first needs it, like other extensions. The statically linked builds still include it. ([#1111])
+- `DUCKDB_BUILD=ReleaseStatic` builds OpenSSL and curl with vcpkg and links them statically, together with the lz4 that DuckDB bundles, so the binary does not depend on the system versions. The new `DUCKDB_BUILD=ReleaseStaticSystem` links DuckDB statically but uses the system libraries. ([#1111], [#1112])
+
+## Fixed
+
+- Fix queries that scan Postgres tables with parallel workers hanging on macOS. ([#1105])
+- Fix creating the pg_duckdb extension inside a transaction, which could leave pg_duckdb's internal caches in an inconsistent state, so that e.g. `ALTER SEQUENCE` was handled as a DuckDB table command. ([#1058])
+- Fix queries on views over non-Postgres data, such as Parquet files, being treated as queries that read Postgres tables. ([#1001])
+- Fix the top level statement state being lost when DuckDB secrets are loaded. ([#1030])
+
+[#983]: https://github.com/duckdb/pg_duckdb/pull/983
+[#1106]: https://github.com/duckdb/pg_duckdb/pull/1106
+[#1038]: https://github.com/duckdb/pg_duckdb/pull/1038
+[#1054]: https://github.com/duckdb/pg_duckdb/pull/1054
+[#1024]: https://github.com/duckdb/pg_duckdb/pull/1024
+[#688]: https://github.com/duckdb/pg_duckdb/pull/688
+[#1103]: https://github.com/duckdb/pg_duckdb/pull/1103
+[#1023]: https://github.com/duckdb/pg_duckdb/pull/1023
+[#1113]: https://github.com/duckdb/pg_duckdb/pull/1113
+[#1025]: https://github.com/duckdb/pg_duckdb/pull/1025
+[#1111]: https://github.com/duckdb/pg_duckdb/pull/1111
+[#1112]: https://github.com/duckdb/pg_duckdb/pull/1112
+[#1105]: https://github.com/duckdb/pg_duckdb/pull/1105
+[#1058]: https://github.com/duckdb/pg_duckdb/pull/1058
+[#1001]: https://github.com/duckdb/pg_duckdb/pull/1001
+[#1030]: https://github.com/duckdb/pg_duckdb/pull/1030
+
 # 1.1.1 (2025-12-16)
 
 ## Changed

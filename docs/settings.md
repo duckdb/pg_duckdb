@@ -33,6 +33,8 @@ Specifies the Postgres role that is allowed to use DuckDB execution, manage secr
 
 Disables specific file systems, preventing access for all users, including superusers. For non-superusers who are not members of both the `pg_read_server_files` and `pg_write_server_files` roles, the `LocalFileSystem` is always disabled. If you add `LocalFileSystem` to this setting, superusers will also be unable to access the local file system through DuckDB.
 
+The system CA certificate bundles that `httpfs` uses to verify `https://` and `s3://` connections stay readable when `LocalFileSystem` is disabled: they are served read-only by `PgDuckDBCACertificateFileSystem`, which only handles those exact paths (`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/ca-bundle.pem` and `/etc/ssl/cert.pem`). Add `PgDuckDBCACertificateFileSystem` to this setting to disable it as well, which makes TLS connections that verify the server certificate fail for those users.
+
 - **Default**: `""`
 - **Access**: Superuser-only
 
@@ -57,6 +59,19 @@ Determines whether community extensions can be installed.
 - **Default**: `false`
 - **Access**: Superuser-only
 
+### `duckdb.allow_unredacted_secrets`
+
+Allows showing unredacted secrets, and is passed to DuckDB's setting of the same name. When enabled:
+
+- DuckDB allows `duckdb_secrets(redact := false)`, which shows the secret values.
+- pg_duckdb writes statements to the server log as is. By default it redacts statements that may contain secrets, see [Secrets in logs and query statistics](secrets.md#secrets-in-logs-and-query-statistics).
+- pg_duckdb no longer hides `CREATE/ALTER USER MAPPING` statements for `duckdb` servers and `CALL duckdb.enable_motherduck(...)` from `pg_stat_statements`, so it records them with their secrets.
+
+Like other settings that are passed to DuckDB, it cannot be changed after DuckDB has been initialized in the session.
+
+- **Default**: `false`
+- **Access**: Superuser-only
+
 ### `duckdb.unsafe_allow_execution_inside_functions`
 
 Allows DuckDB execution inside PostgreSQL functions. This feature can cause crashes in rare cases and is disabled by default. Use with caution.
@@ -65,11 +80,30 @@ Allows DuckDB execution inside PostgreSQL functions. This feature can cause cras
 - **Access**: Superuser-only
 
 
-### `duckdb.enable_external_access` (Experimental)
+### `duckdb.enable_external_access`
 
-Allows DuckDB to access external resources (e.g., HTTP, S3). This setting is not yet well-tested, and disabling it may break unintended `pg_duckdb` functionality.
+Allows DuckDB to access external resources (e.g., the local file system, HTTP, S3, Azure). When set to `false`, DuckDB can no longer read from or write to any file or remote location. This is a powerful way to lock down what `pg_duckdb` is allowed to touch.
+
+> [!WARNING]
+> Disabling this setting blocks **all** external access, including S3 and Azure. So things like `read_parquet('s3://...')` will stop working. To keep specific locations accessible while everything else stays blocked, add them to [`duckdb.allowed_directories`](#duckdballowed_directories).
 
 - **Default**: `true`
+- **Access**: Superuser-only
+
+### `duckdb.allowed_directories`
+
+A comma-separated list of directories and URL prefixes that are always allowed for file access, even when [`duckdb.enable_external_access`](#duckdbenable_external_access) is `false`. This lets you keep external access disabled by default while still allowing a specific allowlist of locations. Entries can be local directories as well as remote prefixes such as `s3://` or `https://` URLs.
+
+For example, to block all access except a single S3 bucket and a local data directory:
+
+```sql
+SET duckdb.allowed_directories = 's3://my-bucket/, /var/lib/data/';
+SET duckdb.enable_external_access = false;
+```
+
+Like `duckdb.enable_external_access`, this setting can only be changed before DuckDB is initialized in the current session. If DuckDB has already been used, reconnect or run `CALL duckdb.recycle_ddb()` first.
+
+- **Default**: `""` (empty)
 - **Access**: Superuser-only
 
 ### `duckdb.azure_transport_option_type`

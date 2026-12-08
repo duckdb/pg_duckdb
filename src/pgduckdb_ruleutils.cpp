@@ -1,4 +1,5 @@
 #include "duckdb.hpp"
+#include "duckdb/common/types/decimal.hpp"
 #include "pgduckdb/pg/string_utils.hpp"
 #include "pgduckdb/pgduckdb_types.hpp"
 #include "pgduckdb/pgduckdb_ddl.hpp"
@@ -100,7 +101,7 @@ pgduckdb_is_fake_type(Oid type_oid) {
 	return false;
 }
 
-bool
+static bool
 pgduckdb_is_duckdb_subscript_type(Oid type_oid) {
 	if (pgduckdb_is_unresolved_type(type_oid)) {
 		return true;
@@ -115,6 +116,10 @@ pgduckdb_is_duckdb_subscript_type(Oid type_oid) {
 	}
 
 	if (pgduckdb::DuckdbMapOid() == type_oid) {
+		return true;
+	}
+
+	if (pgduckdb::DuckdbVariantOid() == type_oid) {
 		return true;
 	}
 
@@ -369,6 +374,64 @@ pgduckdb_show_type(Const *constval, int original_showtype) {
 		return -1;
 	}
 	return original_showtype;
+}
+
+/*
+ * Returns the DuckDB type that keeps the value of an unconstrained NUMERIC
+ * constant, given its numeric_out text. Returns NULL for NaN and the
+ * infinities, for which there is no such type.
+ *
+ * This is the rule DuckDB itself uses for a decimal literal: the width counts
+ * all digits, including the leading zero of a value such as 0.0125, and a
+ * value that needs more than 38 digits becomes a DOUBLE. That way a constant
+ * that has to be quoted, e.g. because it is negative, gets the same type as
+ * one that is passed as a bare literal.
+ */
+static const char *
+NumericConstTypeName(const char *value) {
+	/* numeric_out emits finite values in plain decimal notation: [-]digits[.digits] */
+	const char *digits = value + (*value == '-');
+	size_t integer_digits = strspn(digits, "0123456789");
+	if (integer_digits == 0) {
+		return NULL;
+	}
+
+	const char *end = digits + integer_digits;
+	size_t scale = 0;
+	if (*end == '.') {
+		++end;
+		scale = strspn(end, "0123456789");
+		end += scale;
+	}
+	if (*end != '\0') {
+		return NULL;
+	}
+
+	size_t width = integer_digits + scale;
+	if (width > duckdb::Decimal::MAX_WIDTH_DECIMAL) {
+		return "double";
+	}
+	return psprintf("decimal(%zu,%zu)", width, scale);
+}
+
+/*
+ * Returns the name of the type that get_const_expr casts a constant to.
+ * extval is the text of the constant, as returned by its output function.
+ *
+ * Postgres labels a NUMERIC constant without a typmod as "numeric", which is
+ * an exact type in Postgres. DuckDB reads it as DECIMAL(18,3) though, which
+ * rounds the constant to three decimals and fails for more than 15 integer
+ * digits. So those constants get a type that is derived from their value.
+ */
+const char *
+pgduckdb_const_type_name(Const *constval, const char *extval) {
+	if (constval->consttype == NUMERICOID && constval->consttypmod < 0) {
+		const char *type_name = NumericConstTypeName(extval);
+		if (type_name) {
+			return type_name;
+		}
+	}
+	return format_type_with_typemod(constval->consttype, constval->consttypmod);
 }
 
 bool

@@ -14,6 +14,8 @@
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/storage/table_storage_info.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb/catalog/catalog.hpp"
 #include "pgduckdb/pgduckdb_ddl.hpp"
 #include "pgduckdb/pgduckdb_fdw.hpp"
 #include "pgduckdb/pgduckdb_types.hpp"
@@ -53,6 +55,7 @@ extern "C" {
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/palloc.h"
 #include "utils/snapmgr.h"
@@ -119,14 +122,14 @@ static BackgroundWorkerShmemStruct *BgwShmemStruct;
 MUST be called under a lock
 Get the BGW state for the current database (MyDatabaseId)
 */
-BgwStatePerDB *
+static BgwStatePerDB *
 FindState() {
 	bool found = false;
 	auto state = (BgwStatePerDB *)hash_search(BgwShmemStruct->statePerDB, &MyDatabaseId, HASH_FIND, &found);
 	return found ? state : nullptr;
 }
 
-BgwStatePerDB *
+static BgwStatePerDB *
 GetState() {
 	Assert(is_background_worker);
 	auto state = FindState();
@@ -158,7 +161,7 @@ BackgroundWorkerCheck(duckdb::Connection &connection, int64_t &last_activity_cou
 
 bool CanTakeBgwLockForDatabase(Oid database_oid);
 
-bool
+static bool
 RunOneCheck(int64_t &last_activity_count) {
 	// No need to run if MD is not enabled.
 	if (!IsMotherDuckEnabled()) {
@@ -183,7 +186,7 @@ RunOneCheck(int64_t &last_activity_count) {
 	return false;
 }
 
-void
+static void
 SetBackgroundWorkerState(Oid database_oid) {
 	auto state = (BgwStatePerDB *)hash_search(BgwShmemStruct->statePerDB, &database_oid, HASH_ENTER, NULL);
 	state->latch = MyLatch;
@@ -191,7 +194,7 @@ SetBackgroundWorkerState(Oid database_oid) {
 	state->bgw_session_hint_is_reused = false;
 }
 
-void
+static void
 BgwMainLoop() {
 	elog(LOG, "pg_duckdb background worker: starting");
 
@@ -244,6 +247,8 @@ BgwMainLoop() {
 } // namespace pgduckdb
 
 extern "C" {
+
+PGDLLEXPORT void pgduckdb_background_worker_main(Datum main_arg);
 
 PGDLLEXPORT void
 pgduckdb_background_worker_main(Datum main_arg) {
@@ -309,6 +314,61 @@ force_motherduck_sync(PG_FUNCTION_ARGS) {
 }
 
 namespace pgduckdb {
+#if PG_VERSION_NUM >= 190000
+
+/*
+ * Backend-private handle to the shared hash table. PG19's shmem machinery
+ * stores the pointer here (it requires a stable address at request time, so we
+ * can't point it directly at the not-yet-allocated BgwShmemStruct->statePerDB).
+ * ShmemInit copies it into the shared struct so the rest of the code can keep
+ * reaching the hash table through BgwShmemStruct.
+ */
+static HTAB *bgw_state_per_db = NULL;
+
+/*
+ * PG19 replaced the shmem_request_hook/shmem_startup_hook pair plus the manual
+ * RequestAddinShmemSpace/ShmemInitStruct/ShmemInitHash dance with
+ * RegisterShmemCallbacks(). The big win is that the hash table now gets its own
+ * properly sized contiguous shmem area instead of being carved out of the
+ * anonymous add-in freespace, so we no longer have to over-request space by
+ * hand and hope the hash table fits.
+ */
+static void
+ShmemRequest(void * /*opaque_arg*/) {
+	ShmemStructOpts struct_opts = {
+	    .name = "DuckdbBackgroundWorker Data",
+	    .size = sizeof(BackgroundWorkerShmemStruct),
+	    .ptr = (void **)&BgwShmemStruct,
+	};
+	ShmemRequestStructWithOpts(&struct_opts);
+
+	ShmemHashOpts hash_opts = {
+	    .name = "ProcBgwStatePerDB",
+	    .nelems = max_worker_processes,
+	    .hash_info = {.keysize = sizeof(Oid), .entrysize = sizeof(BgwStatePerDB)},
+	    .hash_flags = HASH_ELEM | HASH_BLOBS,
+	    .ptr = &bgw_state_per_db,
+	};
+	ShmemRequestHashWithOpts(&hash_opts);
+}
+
+static void
+ShmemInit(void * /*opaque_arg*/) {
+	/*
+	 * Runs once, after both shmem areas have been allocated and BgwShmemStruct
+	 * / bgw_state_per_db have been pointed at them. We only need to initialize
+	 * the struct contents; the hash table itself is already created by the
+	 * machinery. statePerDB lives in shared memory (mapped at the same address
+	 * in every backend), so storing the handle here once is enough for all
+	 * backends to find it.
+	 */
+	MemSet(BgwShmemStruct, 0, sizeof(BackgroundWorkerShmemStruct));
+	SpinLockInit(&BgwShmemStruct->lock);
+	BgwShmemStruct->statePerDB = bgw_state_per_db;
+}
+
+#else
+
 #if PG_VERSION_NUM >= 150000
 static shmem_request_hook_type prev_shmem_request_hook = NULL;
 #endif
@@ -367,9 +427,11 @@ ShmemStartup(void) {
 	LWLockRelease(AddinShmemInitLock);
 }
 
+#endif
+
 constexpr const char *PGDUCKDB_SYNC_WORKER_NAME = "pg_duckdb sync worker";
 
-bool
+static bool
 HasBgwRunningForMyDatabase() {
 	const auto num_backends = pgstat_fetch_stat_numbackends();
 	for (int backend_idx = 1; backend_idx <= num_backends; ++backend_idx) {
@@ -444,15 +506,27 @@ UnclaimBgwSessionHint(int /*code*/, Datum /*arg*/) {
 void
 InitBackgroundWorkersShmem(void) {
 	/* Set up the shared memory hooks */
+#if PG_VERSION_NUM >= 190000
+	/*
+	 * RegisterShmemCallbacks stores the pointer we pass (it lappend()s it onto
+	 * a list and calls request_fn later, once this function has already
+	 * returned), so the struct must outlive this call. Hence "static".
+	 */
+	static const ShmemCallbacks callbacks = {
+	    .request_fn = ShmemRequest,
+	    .init_fn = ShmemInit,
+	};
+	RegisterShmemCallbacks(&callbacks);
+#else
 #if PG_VERSION_NUM >= 150000
 	prev_shmem_request_hook = shmem_request_hook;
 	shmem_request_hook = ShmemRequest;
 #else
 	ShmemRequest();
 #endif
-
 	prev_shmem_startup_hook = shmem_startup_hook;
 	shmem_startup_hook = ShmemStartup;
+#endif
 
 	Datum random_uuid = DirectFunctionCall1(gen_random_uuid, 0);
 	Datum uuid_datum = DirectFunctionCall1(uuid_out, random_uuid);
@@ -545,7 +619,7 @@ PossiblyReuseBgwSessionHint(void) {
 bool doing_motherduck_sync;
 char *current_motherduck_catalog_version;
 
-std::string
+static std::string
 PgSchemaName(const std::string &db_name, const std::string &schema_name, bool is_default_db) {
 	if (is_default_db) {
 		/*
@@ -557,14 +631,14 @@ PgSchemaName(const std::string &db_name, const std::string &schema_name, bool is
 	}
 
 	std::ostringstream oss;
-	oss << "ddb$" << duckdb::KeywordHelper::EscapeQuotes(db_name, '$');
+	oss << "ddb$" << duckdb::StringUtil::Replace(db_name, "$", "$$");
 	if (schema_name != "main") {
-		oss << "$" << duckdb::KeywordHelper::EscapeQuotes(schema_name, '$');
+		oss << "$" << duckdb::StringUtil::Replace(schema_name, "$", "$$");
 	}
 	return oss.str();
 }
 
-std::string
+static std::string
 DropPgRelationString(const char *postgres_schema_name, const char *relation_name, char relation_kind,
                      bool with_cascade) {
 	std::ostringstream oss;
@@ -574,9 +648,9 @@ DropPgRelationString(const char *postgres_schema_name, const char *relation_name
 	} else {
 		oss << "TABLE ";
 	}
-	oss << duckdb::KeywordHelper::WriteQuoted(postgres_schema_name, '"');
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(postgres_schema_name, '"');
 	oss << ".";
-	oss << duckdb::KeywordHelper::WriteQuoted(relation_name, '"');
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(relation_name, '"');
 	if (with_cascade) {
 		oss << " CASCADE";
 	}
@@ -584,19 +658,23 @@ DropPgRelationString(const char *postgres_schema_name, const char *relation_name
 	return oss.str();
 }
 
-std::string
+static std::string
 CreatePgViewString(duckdb::CreateViewInfo &info, bool is_default_db) {
 	std::ostringstream oss;
+	auto &qualified_name = info.GetQualifiedName();
+	const auto &catalog = qualified_name.Catalog().GetIdentifierName();
+	const auto &schema = qualified_name.Schema().GetIdentifierName();
+	const auto &view_name = info.GetViewName().GetIdentifierName();
 
 	oss << "CREATE VIEW ";
-	std::string schema_name = PgSchemaName(info.catalog, info.schema, is_default_db);
-	oss << duckdb::KeywordHelper::WriteQuoted(schema_name, '"');
+	std::string schema_name = PgSchemaName(catalog, schema, is_default_db);
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(schema_name, '"');
 	oss << ".";
-	oss << duckdb::KeywordHelper::WriteQuoted(info.view_name, '"');
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(view_name, '"');
 	if (!info.aliases.empty()) {
 		oss << " (";
-		oss << duckdb::StringUtil::Join(info.aliases, info.aliases.size(), ", ", [](const std::string &name) {
-			return duckdb::KeywordHelper::WriteQuoted(name, '"');
+		oss << duckdb::StringUtil::Join(info.aliases, info.aliases.size(), ", ", [](const duckdb::Identifier &name) {
+			return duckdb::KeywordHelper::WriteQuotedAndEscaped(name.GetIdentifierName(), '"');
 		});
 		oss << ")";
 	}
@@ -610,7 +688,7 @@ CreatePgViewString(duckdb::CreateViewInfo &info, bool is_default_db) {
 		Oid postgres_type = GetPostgresDuckDBType(*it_types);
 		if (postgres_type == InvalidOid) {
 			elog(WARNING, "Skipping column %s in table %s.%s.%s due to unsupported type", it_names->c_str(),
-			     info.catalog.c_str(), info.schema.c_str(), info.view_name.c_str());
+			     catalog.c_str(), schema.c_str(), view_name.c_str());
 			continue;
 		}
 		if (!first) {
@@ -619,36 +697,40 @@ CreatePgViewString(duckdb::CreateViewInfo &info, bool is_default_db) {
 			first = false;
 		}
 
-		oss << "r[" << duckdb::KeywordHelper::WriteQuoted(*it_names, '\'') << "]::";
+		oss << "r[" << duckdb::KeywordHelper::WriteQuotedAndEscaped(it_names->GetIdentifierName(), '\'') << "]::";
 		int32_t typemod = GetPostgresDuckDBTypemod(*it_types);
 		oss << format_type_with_typemod(postgres_type, typemod);
-		oss << " AS " << duckdb::KeywordHelper::WriteQuoted(*it_names, '"');
+		oss << " AS " << duckdb::KeywordHelper::WriteQuotedAndEscaped(it_names->GetIdentifierName(), '"');
 	}
 
 	if (first) {
-		elog(WARNING, "Skipping view %s.%s.%s because none of its columns had supported types", info.catalog.c_str(),
-		     info.schema.c_str(), info.view_name.c_str());
+		elog(WARNING, "Skipping view %s.%s.%s because none of its columns had supported types", catalog.c_str(),
+		     schema.c_str(), view_name.c_str());
 		return "";
 	}
 
 	oss << " FROM duckdb.view(";
-	oss << duckdb::KeywordHelper::WriteQuoted(info.catalog) << ", ";
-	oss << duckdb::KeywordHelper::WriteQuoted(info.schema) << ", ";
-	oss << duckdb::KeywordHelper::WriteQuoted(info.view_name) << ", ";
-	oss << duckdb::KeywordHelper::WriteQuoted(info.query->ToString(), '\'');
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(catalog, '\'') << ", ";
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(schema, '\'') << ", ";
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(view_name, '\'') << ", ";
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(info.query->ToString(), '\'');
 	oss << ") r;";
 	return oss.str();
 }
 
-std::string
+static std::string
 CreatePgTableString(duckdb::CreateTableInfo &info, bool is_default_db) {
 	std::ostringstream oss;
+	auto &qualified_name = info.GetQualifiedName();
+	const auto &catalog = qualified_name.Catalog().GetIdentifierName();
+	const auto &schema = qualified_name.Schema().GetIdentifierName();
+	const auto &table_name = info.GetTableName().GetIdentifierName();
 
 	oss << "CREATE TABLE ";
-	std::string schema_name = PgSchemaName(info.catalog, info.schema, is_default_db);
-	oss << duckdb::KeywordHelper::WriteQuoted(schema_name, '"');
+	std::string schema_name = PgSchemaName(catalog, schema, is_default_db);
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(schema_name, '"');
 	oss << ".";
-	oss << duckdb::KeywordHelper::WriteQuoted(info.table, '"');
+	oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(table_name, '"');
 	oss << "(";
 
 	bool first = true;
@@ -665,15 +747,15 @@ CreatePgTableString(duckdb::CreateTableInfo &info, bool is_default_db) {
 			oss << ", ";
 		}
 
-		oss << duckdb::KeywordHelper::WriteQuoted(column.Name(), '"');
+		oss << duckdb::KeywordHelper::WriteQuotedAndEscaped(column.Name().GetIdentifierName(), '"');
 		oss << " ";
 		int32_t typemod = GetPostgresDuckDBTypemod(column.Type());
 		oss << format_type_with_typemod(postgres_type, typemod);
 	}
 
 	if (first) {
-		elog(WARNING, "Skipping table %s.%s.%s because non of its columns had supported types", info.catalog.c_str(),
-		     info.schema.c_str(), info.table.c_str());
+		elog(WARNING, "Skipping table %s.%s.%s because non of its columns had supported types", catalog.c_str(),
+		     schema.c_str(), table_name.c_str());
 		return "";
 	}
 
@@ -683,7 +765,7 @@ CreatePgTableString(duckdb::CreateTableInfo &info, bool is_default_db) {
 
 static std::string
 CreatePgSchemaString(std::string postgres_schema_name) {
-	return "CREATE SCHEMA " + duckdb::KeywordHelper::WriteQuoted(postgres_schema_name, '"') + ";";
+	return "CREATE SCHEMA " + duckdb::KeywordHelper::WriteQuotedAndEscaped(postgres_schema_name, '"') + ";";
 }
 
 /*
@@ -702,7 +784,7 @@ CreatePgSchemaString(std::string postgres_schema_name) {
  * See the following thread for details:
  * https://www.postgresql.org/message-id/flat/CAFcNs%2Bp%2BfD5HEXEiZMZC1COnXkJCMnUK0%3Dr4agmZP%3D9Hi%2BYcJA%40mail.gmail.com
  */
-void
+static void
 SPI_commit_that_works_in_bgworker() {
 	if (is_background_worker) {
 		SPI_finish();
@@ -1165,10 +1247,9 @@ SyncMotherDuckCatalogsWithPg_Cpp(bool drop_with_cascade, duckdb::ClientContext &
 
 	initial_cache_version = pgduckdb::CacheVersion();
 
-	auto &db_manager = duckdb::DatabaseManager::Get(context);
-	const auto &default_db = db_manager.GetDefaultDatabase(context);
-	auto result =
-	    context.Query("SELECT alias, server_catalog_version::text FROM __md_local_databases_metadata()", false);
+	const auto default_db = duckdb::DatabaseManager::GetDefaultDatabase(context).GetIdentifierName();
+	auto result = context.Query("SELECT alias, server_catalog_version::text FROM __md_local_databases_metadata()",
+	                            duckdb::QueryParameters());
 	if (result->HasError()) {
 		elog(WARNING, "Failed to fetch MotherDuck database metadata: %s", result->GetError().c_str());
 		return;
@@ -1230,7 +1311,8 @@ SyncMotherDuckCatalogsWithPg_Cpp(bool drop_with_cascade, duckdb::ClientContext &
 				continue;
 			}
 
-			std::string postgres_schema_name = PgSchemaName(motherduck_db, schema.name, is_default_db);
+			std::string postgres_schema_name =
+			    PgSchemaName(motherduck_db, schema.name.GetIdentifierName(), is_default_db);
 			if (!CreateSchemaIfNotExists(postgres_schema_name.c_str(), is_default_db)) {
 				/* We failed to create the schema, so we skip the tables in it */
 				continue;
@@ -1244,8 +1326,7 @@ SyncMotherDuckCatalogsWithPg_Cpp(bool drop_with_cascade, duckdb::ClientContext &
 				auto &table = entry.Cast<duckdb::TableCatalogEntry>();
 
 				auto table_info = duckdb::unique_ptr_cast<duckdb::CreateInfo, duckdb::CreateTableInfo>(table.GetInfo());
-				table_info->schema = table.schema.name;
-				table_info->catalog = motherduck_db;
+				table_info->SetQualification(duckdb::Identifier(motherduck_db), table.schema.name);
 
 				auto create_query = CreatePgTableString(*table_info, is_default_db);
 				if (create_query.empty()) {
@@ -1267,8 +1348,7 @@ SyncMotherDuckCatalogsWithPg_Cpp(bool drop_with_cascade, duckdb::ClientContext &
 				auto &view = entry.Cast<duckdb::ViewCatalogEntry>();
 				auto view_info = duckdb::unique_ptr_cast<duckdb::CreateInfo, duckdb::CreateViewInfo>(view.GetInfo());
 
-				view_info->schema = view.schema.name;
-				view_info->catalog = motherduck_db;
+				view_info->SetQualification(duckdb::Identifier(motherduck_db), view.schema.name);
 
 				auto create_query = CreatePgViewString(*view_info, is_default_db);
 				if (create_query.empty()) {

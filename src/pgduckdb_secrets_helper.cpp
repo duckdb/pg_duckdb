@@ -6,6 +6,8 @@
 #include "pgduckdb/utility/cpp_wrapper.hpp"
 #include "pgduckdb/pgduckdb_duckdb.hpp"
 
+#include "pgduckdb/pgduckdb_xact.hpp"
+
 extern "C" {
 #include "postgres.h"
 
@@ -81,6 +83,7 @@ MakeDuckDBCreateSecretQuery(const char *server_name, const char *type, List *ser
 List *
 ListDuckDBCreateSecretQueries() {
 	MemoryContext entry_ctx = CurrentMemoryContext;
+	bool was_top_level_statement = pgduckdb::IsStatementTopLevel();
 	SPI_connect();
 
 	// List all SERVER created with 'duckdb' FDW
@@ -129,6 +132,7 @@ ListDuckDBCreateSecretQueries() {
 	}
 
 	SPI_finish();
+	pgduckdb::SetStatementTopLevel(was_top_level_statement);
 	return results;
 }
 
@@ -171,7 +175,7 @@ FindUserMapping(Oid userid, Oid serverid, bool with_options) {
 	return um;
 }
 
-const char *
+static const char *
 GetQueryError(const char *query, List *server_options) {
 	// Create a new connection on the DB so we can create the secret and rollback without modifying the transaction
 	// state of the main connection.
@@ -202,7 +206,7 @@ GetQueryError(const char *query, List *server_options) {
 	std::vector<std::string> restricted_options_in_server;
 	for (const auto &k : kv_secret->redact_keys) {
 		if (FindOption(server_options, k.c_str()) != NULL) {
-			restricted_options_in_server.push_back(k);
+			restricted_options_in_server.push_back(k.GetIdentifierName());
 		}
 	}
 
