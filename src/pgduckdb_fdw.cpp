@@ -8,6 +8,7 @@ extern "C" {
 #include "catalog/pg_foreign_table.h"
 #include "catalog/pg_user_mapping.h"
 #include "commands/defrem.h"
+#include "commands/extension.h"
 #include "catalog/dependency.h"
 #include "executor/executor.h"
 #include "executor/spi.h"
@@ -354,7 +355,15 @@ pgduckdb_fdw_validator(PG_FUNCTION_ARGS) {
 	} else if (catalog == ForeignServerRelationId) {
 		auto server_type = pgduckdb::CurrentServerType;
 		pgduckdb::CurrentServerType = nullptr;
-		if (AreStringEqual(server_type, "motherduck")) {
+		if (server_type == nullptr && creating_extension &&
+		    CurrentExtensionObject == get_extension_oid("pg_duckdb", true)) {
+			/*
+			 * Our own extension script creates the "duckdb" server for foreign
+			 * tables. The utility hook that records the server type does not
+			 * run while that script executes (see IsExtensionRegistered), so
+			 * there is no type to validate here; the script is trusted.
+			 */
+		} else if (AreStringEqual(server_type, "motherduck")) {
 			ValidateMotherduckServerFdw(options_list, catalog);
 		} else if (AreStringEqual(server_type, "foreign_table")) {
 			// do nothing
