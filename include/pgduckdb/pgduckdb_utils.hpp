@@ -259,6 +259,14 @@ InterruptIfOpen(duckdb::ClientContext &context, Result &result) {
 	return true;
 }
 
+/*
+ * Raises the error of the pending interrupt that ends the query (see pg::QueryInterruptPending) as an exception. Must
+ * be called on the main thread, and only after DuckDB stopped executing the query: when the backend is terminated,
+ * Postgres exits the process from here, and no DuckDB thread may run a task of the query or wait for the main thread
+ * then.
+ */
+[[noreturn]] void ThrowQueryInterrupt(const char *name);
+
 duckdb::unique_ptr<duckdb::QueryResult> DuckDBQueryOrThrow(duckdb::ClientContext &context, const std::string &query);
 
 duckdb::unique_ptr<duckdb::QueryResult> DuckDBQueryOrThrow(duckdb::Connection &connection, const std::string &query);
