@@ -460,6 +460,12 @@ PostgresTableReader::MarkPlanParallelAware(Plan *plan) {
  */
 TupleTableSlot *
 PostgresTableReader::GetNextTuple() {
+	/*
+	 * Above the guard, not below it: the guard's sigsetjmp lives in its own frame, so a longjmp out
+	 * of the scan skips every frame deeper than that one and restore_stack_base() would never run.
+	 * Init() and Cleanup() place it the same way.
+	 */
+	PostgresScopedStackReset scoped_stack_reset;
 	return PostgresMemberGuard(PostgresTableReader::GetNextTupleUnsafe);
 }
 
