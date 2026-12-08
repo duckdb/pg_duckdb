@@ -69,8 +69,9 @@ private:
 };
 
 /*
- * Calls a Postgres function and turns a Postgres error that it raises into a C++ exception. On DuckDB threads the
- * function is called on the main thread (see MainThreadDispatcher).
+ * Calls a Postgres function and turns a Postgres error that it raises into a C++ exception, which keeps the
+ * SQLSTATE, detail and hint of the error (see pg::ThrowAsDuckdbException). On DuckDB threads the function is called
+ * on the main thread (see MainThreadDispatcher).
  */
 template <typename Func, Func func, typename... FuncArgs>
 typename std::invoke_result<Func, FuncArgs...>::type
@@ -112,8 +113,7 @@ __PostgresFunctionGuard__(const char *func_name, FuncArgs... args) {
 		}
 	} // PG_END_TRY
 
-	auto message = duckdb::StringUtil::Format("(PGDuckDB/%s) %s", func_name, pg::GetErrorDataMessage(edata));
-	throw duckdb::Exception(duckdb::ExceptionType::EXECUTOR, message);
+	pg::ThrowAsDuckdbException(func_name, edata);
 }
 
 #define PostgresFunctionGuard(FUNC, ...)                                                                               \
@@ -159,8 +159,7 @@ __PostgresMemberGuard__(ReturnType (T::*func)(FuncArgs... args), T *instance, co
 		}
 	} // PG_END_TRY
 
-	auto message = duckdb::StringUtil::Format("(PGDuckDB/%s) %s", func_name, pg::GetErrorDataMessage(edata));
-	throw duckdb::Exception(duckdb::ExceptionType::EXECUTOR, message);
+	pg::ThrowAsDuckdbException(func_name, edata);
 }
 
 #define PostgresMemberGuard(FUNC, ...) pgduckdb::__PostgresMemberGuard__(&FUNC, this, __func__, ##__VA_ARGS__)
@@ -202,8 +201,7 @@ PostgresLambdaGuard(const char *name, Func &&func) -> decltype(func()) {
 		}
 	} // PG_END_TRY
 
-	auto message = duckdb::StringUtil::Format("(PGDuckDB/%s) %s", name, pg::GetErrorDataMessage(edata));
-	throw duckdb::Exception(duckdb::ExceptionType::EXECUTOR, message);
+	pg::ThrowAsDuckdbException(name, edata);
 }
 
 /*

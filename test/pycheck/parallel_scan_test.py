@@ -165,7 +165,8 @@ def test_parallel_worker_error_after_limit(pg: Postgres):
                 try:
                     # Depending on timing the worker error is caught in the cleanup or fails the query
                     assert cur.sql("SELECT id FROM t LIMIT 1") == 1
-                except psycopg.errors.InternalError:
+                except psycopg.errors.RaiseException:
+                    # The error keeps the SQLSTATE that the worker raised it with
                     cur.sql("ROLLBACK")
                     continue
                 # The transaction must still be usable for writes
@@ -230,7 +231,7 @@ def test_cancel_while_parallel_worker_waits_for_lock(pg: Postgres):
             reader.sql("SET statement_timeout = '500ms'")
             start = time.monotonic()
             with pytest.raises(
-                psycopg.errors.InternalError,
+                psycopg.errors.QueryCanceled,
                 match="canceling statement due to statement timeout",
             ):
                 reader.sql("SELECT count(*) FROM p")

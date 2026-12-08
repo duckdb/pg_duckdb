@@ -273,16 +273,13 @@ def test_copy_to_cancelled_foreign_table(pg: Postgres, cur: Cursor, tmp_path: Pa
             OPTIONS (schema_name '{schema}', table_name 'remote_src')
         """)
 
-        # Open the connection to the foreign server with Postgres execution, so
-        # that the COPY below reuses it and the timeout can only hit during the
-        # remote fetch. Connection errors also keep their details this way.
-        cur.sql("SET duckdb.force_execution = false")
+        # Open the connection to the foreign server first, so that the COPY
+        # below reuses it and the timeout can only hit during the remote fetch.
         assert cur.sql("SELECT count(*) FROM fast_ft") == 20
-        cur.sql("RESET duckdb.force_execution")
 
         cur.sql("SET statement_timeout = '1s'")
         with pytest.raises(
-            psycopg.errors.InternalError,
+            psycopg.errors.QueryCanceled,
             match="canceling statement due to statement timeout",
         ):
             cur.sql(f"COPY slow_ft TO '{tmp_path / 'slow_ft.parquet'}'")

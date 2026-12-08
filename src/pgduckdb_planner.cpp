@@ -45,6 +45,7 @@ extern "C" {
 #endif
 }
 
+#include "pgduckdb/pg/error_data.hpp"
 #include "pgduckdb/pg/types.hpp"
 #include "pgduckdb/pgduckdb_duckdb.hpp"
 #include "pgduckdb/pgduckdb_node.hpp"
@@ -443,10 +444,20 @@ CreatePlan(Query *query, bool throw_error) {
 	duckdb::unique_ptr<duckdb::PreparedStatement> prepared_query = DuckdbPrepare(query);
 
 	if (prepared_query->HasError()) {
-		if (!throw_error && IsMissingCatalogTableFunctionError(query, prepared_query->GetErrorObject())) {
+		auto &error = prepared_query->GetErrorObject();
+		if (!throw_error && IsMissingCatalogTableFunctionError(query, error)) {
 			elevel = DEBUG1;
 		}
-		elog(elevel, "(PGDuckDB/CreatePlan) Prepared query returned an error: %s", prepared_query->GetError().c_str());
+		const char *error_message = prepared_query->GetError().c_str();
+		if (throw_error) {
+			// When Postgres raised the error, e.g. for a failed permission check of a Postgres schema, keep its
+			// SQLSTATE, detail and hint
+			auto error_fields = pgduckdb::pg::GetErrorFields(error);
+			ereport(ERROR,
+			        (pgduckdb::pg::AddErrorFields(error_fields),
+			         errmsg_internal("(PGDuckDB/CreatePlan) Prepared query returned an error: %s", error_message)));
+		}
+		elog(elevel, "(PGDuckDB/CreatePlan) Prepared query returned an error: %s", error_message);
 		return nullptr;
 	}
 
