@@ -102,8 +102,23 @@ ToString(char *value) {
 	config.SetOptionByName(#ddb_option_name, duckdb::Value(duckdb_##ddb_option_name));                                 \
 	elog(DEBUG2, "[PGDuckDB] Set DuckDB option: '" #ddb_option_name "'=%s", ToString(duckdb_##ddb_option_name).c_str());
 
+/*
+ * Creates the DuckDB instance of the backend. If that fails halfway, e.g. because a statement that configures the
+ * instance fails or is cancelled, the instance is destroyed again. Later queries of the session would otherwise use
+ * it as it is, without the settings that were not applied yet, such as the ones that restrict file access.
+ */
 void
 DuckDBManager::Initialize() {
+	try {
+		InitializeDatabase();
+	} catch (...) {
+		Reset();
+		throw;
+	}
+}
+
+void
+DuckDBManager::InitializeDatabase() {
 	elog(DEBUG2, "(PGDuckDB/DuckDBManager) Creating DuckDB instance");
 
 	static bool registered_exit_callback = false;
