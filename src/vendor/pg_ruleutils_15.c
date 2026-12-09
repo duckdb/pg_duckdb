@@ -10747,10 +10747,11 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
 			break;
 	}
 
-	pfree(extval);
-
 	if (showtype < 0)
+	{
+		pfree(extval);
 		return;
+	}
 
 	/*
 	 * For showtype == 0, append ::typename unless the constant will be
@@ -10784,8 +10785,8 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
 	}
 	if (needlabel || showtype > 0)
 		appendStringInfo(buf, "::%s",
-						 format_type_with_typemod(constval->consttype,
-												  constval->consttypmod));
+						 pgduckdb_const_type_name(constval, extval));
+	pfree(extval);
 
 	get_const_collation(constval, context);
 }

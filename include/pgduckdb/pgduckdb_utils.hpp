@@ -5,6 +5,7 @@
 #include "pgduckdb/pgduckdb_duckdb.hpp"
 #include "pgduckdb/pg/error_data.hpp"
 #include "pgduckdb/logger.hpp"
+#include "pgduckdb/utility/main_thread_dispatcher.hpp"
 
 #include <setjmp.h>
 
@@ -17,18 +18,38 @@ struct ErrorContextCallback;
 struct MemoryContextData;
 
 typedef struct MemoryContextData *MemoryContext;
-typedef char *pg_stack_base_t;
 
 extern sigjmp_buf *PG_exception_stack;
+extern volatile uint32_t QueryCancelHoldoffCount;
 extern MemoryContext CurrentMemoryContext;
 extern ErrorContextCallback *error_context_stack;
 extern ErrorData *CopyErrorData();
 extern void FlushErrorState();
-extern pg_stack_base_t set_stack_base();
-extern void restore_stack_base(pg_stack_base_t base);
 }
 
 namespace pgduckdb {
+
+/*
+ * errfinish resets the interrupt holdoff counts before it jumps to the error
+ * handler, because Postgres expects the handler to abort the transaction. We
+ * turn the error into an exception and continue instead, so the counts have to
+ * be restored to their values from before the call. Otherwise e.g. the cancel
+ * interrupts held during DuckDB execution would no longer be held.
+ */
+struct PgInterruptHoldoffState {
+	PgInterruptHoldoffState()
+	    : interrupt_holdoff_count(InterruptHoldoffCount), query_cancel_holdoff_count(QueryCancelHoldoffCount) {
+	}
+
+	void
+	Restore() const {
+		InterruptHoldoffCount = interrupt_holdoff_count;
+		QueryCancelHoldoffCount = query_cancel_holdoff_count;
+	}
+
+	uint32_t interrupt_holdoff_count;
+	uint32_t query_cancel_holdoff_count;
+};
 
 struct PgExceptionGuard {
 	PgExceptionGuard() : _save_exception_stack(PG_exception_stack), _save_context_stack(error_context_stack) {
@@ -48,44 +69,21 @@ private:
 };
 
 /*
- * PostgresScopedStackReset is a RAII class that saves the current stack base
- * and restores it on destruction. When calling certain Postgres C functions
- * from other threads than the main thread this is necessary to avoid Postgres
- * throwing an error running out of stack space. In codepaths that postgres
- * expects to be called recursively it checks if the stack size is still within
- * the limit set by max_stack_depth. It does so by comparing the current stack
- * pointer to the pointer it saved when starting the process. But since
- * different threads have different stacks, this check will fail basically
- * automatically if the thread is not the main thread. This class is a
- * workaround for this problem, by configuring a new stack base matching the
- * current location of the stack. This does mean that the stack might grow
- * higher than, but for our use case this shouldn't matter anyway because we
- * don't expect any recursive functions to be called. And even if we did expect
- * that, the default max_stack_depth is conservative enough to handle this small
- * bit of extra stack space.
- */
-struct PostgresScopedStackReset {
-	PostgresScopedStackReset() : saved_current_stack(set_stack_base()) {
-	}
-
-	~PostgresScopedStackReset() {
-		restore_stack_base(saved_current_stack);
-	}
-	pg_stack_base_t saved_current_stack;
-
-private:
-	PostgresScopedStackReset(const PostgresScopedStackReset &) = delete;
-	PostgresScopedStackReset &operator=(const PostgresScopedStackReset &) = delete;
-};
-
-/*
- * DuckdbGlobalLock should be held before calling.
+ * Calls a Postgres function and turns a Postgres error that it raises into a C++ exception, which keeps the
+ * SQLSTATE, detail and hint of the error (see pg::ThrowAsDuckdbException). On DuckDB threads the function is called
+ * on the main thread (see MainThreadDispatcher).
  */
 template <typename Func, Func func, typename... FuncArgs>
 typename std::invoke_result<Func, FuncArgs...>::type
 __PostgresFunctionGuard__(const char *func_name, FuncArgs... args) {
+	if (!MainThreadDispatcher::IsMainThread()) {
+		return MainThreadDispatcher::RunOnMainThread(
+		    [&]() { return __PostgresFunctionGuard__<Func, func, FuncArgs...>(func_name, args...); });
+	}
+
 	std::lock_guard<std::recursive_mutex> lock(pgduckdb::GlobalProcessLock::GetLock());
 	MemoryContext ctx = CurrentMemoryContext;
+	PgInterruptHoldoffState holdoff_state;
 
 	{ // PG_TRY
 		PgExceptionGuard g;
@@ -97,6 +95,7 @@ __PostgresFunctionGuard__(const char *func_name, FuncArgs... args) {
 	}
 
 	CurrentMemoryContext = ctx;
+	holdoff_state.Restore();
 
 	ErrorData *edata = nullptr;
 	{ // PG_CATCH
@@ -114,8 +113,7 @@ __PostgresFunctionGuard__(const char *func_name, FuncArgs... args) {
 		}
 	} // PG_END_TRY
 
-	auto message = duckdb::StringUtil::Format("(PGDuckDB/%s) %s", func_name, pg::GetErrorDataMessage(edata));
-	throw duckdb::Exception(duckdb::ExceptionType::EXECUTOR, message);
+	pg::ThrowAsDuckdbException(func_name, edata);
 }
 
 #define PostgresFunctionGuard(FUNC, ...)                                                                               \
@@ -124,7 +122,13 @@ __PostgresFunctionGuard__(const char *func_name, FuncArgs... args) {
 template <typename T, typename ReturnType, typename... FuncArgs>
 ReturnType
 __PostgresMemberGuard__(ReturnType (T::*func)(FuncArgs... args), T *instance, const char *func_name, FuncArgs... args) {
+	if (!MainThreadDispatcher::IsMainThread()) {
+		return MainThreadDispatcher::RunOnMainThread(
+		    [&]() { return __PostgresMemberGuard__<T, ReturnType, FuncArgs...>(func, instance, func_name, args...); });
+	}
+
 	MemoryContext ctx = CurrentMemoryContext;
+	PgInterruptHoldoffState holdoff_state;
 
 	{ // Scope for PG_END_TRY
 		PgExceptionGuard g;
@@ -136,6 +140,7 @@ __PostgresMemberGuard__(ReturnType (T::*func)(FuncArgs... args), T *instance, co
 	} // PG_END_TRY();
 
 	CurrentMemoryContext = ctx;
+	holdoff_state.Restore();
 
 	ErrorData *edata = nullptr;
 
@@ -154,11 +159,113 @@ __PostgresMemberGuard__(ReturnType (T::*func)(FuncArgs... args), T *instance, co
 		}
 	} // PG_END_TRY
 
-	auto message = duckdb::StringUtil::Format("(PGDuckDB/%s) %s", func_name, pg::GetErrorDataMessage(edata));
-	throw duckdb::Exception(duckdb::ExceptionType::EXECUTOR, message);
+	pg::ThrowAsDuckdbException(func_name, edata);
 }
 
 #define PostgresMemberGuard(FUNC, ...) pgduckdb::__PostgresMemberGuard__(&FUNC, this, __func__, ##__VA_ARGS__)
+
+/*
+ * Like PostgresFunctionGuard, for code that calls several Postgres functions. Must be called on the main thread.
+ */
+template <typename Func>
+auto
+PostgresLambdaGuard(const char *name, Func &&func) -> decltype(func()) {
+	D_ASSERT(MainThreadDispatcher::IsMainThread());
+	std::lock_guard<std::recursive_mutex> lock(pgduckdb::GlobalProcessLock::GetLock());
+	MemoryContext ctx = CurrentMemoryContext;
+	PgInterruptHoldoffState holdoff_state;
+
+	{ // PG_TRY
+		PgExceptionGuard g;
+		sigjmp_buf _local_sigjmp_buf;
+		if (sigsetjmp(_local_sigjmp_buf, 0) == 0) {
+			PG_exception_stack = &_local_sigjmp_buf;
+			return func();
+		}
+	}
+
+	CurrentMemoryContext = ctx;
+	holdoff_state.Restore();
+
+	ErrorData *edata = nullptr;
+	{ // PG_CATCH
+		PgExceptionGuard g;
+		sigjmp_buf _local_sigjmp_buf;
+		if (sigsetjmp(_local_sigjmp_buf, 0) == 0) {
+			PG_exception_stack = &_local_sigjmp_buf;
+
+			edata = CopyErrorData();
+			FlushErrorState();
+		} else {
+			throw duckdb::Exception(duckdb::ExceptionType::EXECUTOR, "Failed to extract Postgres error message");
+		}
+	} // PG_END_TRY
+
+	pg::ThrowAsDuckdbException(name, edata);
+}
+
+/*
+ * Allows query cancel interrupts while it exists, also when they are held off. See RunPostgresOnMainThread.
+ */
+struct CancelInterruptsAllowedGuard {
+	CancelInterruptsAllowedGuard() : query_cancel_holdoff_count(QueryCancelHoldoffCount) {
+		QueryCancelHoldoffCount = 0;
+	}
+
+	~CancelInterruptsAllowedGuard() {
+		QueryCancelHoldoffCount = query_cancel_holdoff_count;
+	}
+
+	CancelInterruptsAllowedGuard(const CancelInterruptsAllowedGuard &) = delete;
+	CancelInterruptsAllowedGuard &operator=(const CancelInterruptsAllowedGuard &) = delete;
+
+	uint32_t query_cancel_holdoff_count;
+};
+
+/*
+ * Runs func on the main thread (see MainThreadDispatcher) while holding the GlobalProcessLock, and turns Postgres
+ * errors into exceptions. For the Postgres code that DuckDB runs to scan Postgres tables, which can also change
+ * pg_duckdb state that DuckDB threads share.
+ *
+ * Query cancel interrupts are held off while DuckDB executes a query (see CancelInterruptsHoldoffGuard), and a
+ * cancel request is handled in between DuckDB tasks instead. But the Postgres code of a scan can wait for a long
+ * time, e.g. for a lock, a parallel worker, or a remote server. With cancel interrupts held off, nothing could end
+ * such a wait: the main thread is the only thread that runs Postgres code. So cancel interrupts are allowed here.
+ * A cancel request, statement_timeout or lock_timeout then raises an error, which fails the DuckDB query.
+ */
+template <typename Func>
+auto
+RunPostgresOnMainThread(const char *name, Func &&func) -> decltype(func()) {
+	return MainThreadDispatcher::RunOnMainThread([&]() {
+		CancelInterruptsAllowedGuard cancel_interrupts_allowed;
+		return PostgresLambdaGuard(name, func);
+	});
+}
+
+/*
+ * Interrupts the query of a result that DuckDB still executes, and returns whether it did. Call this before
+ * destroying such a result: DuckDB then waits for all tasks of the query, and the DuckDB threads that wait for the
+ * main thread to run their Postgres code only give up when the query is interrupted (see MainThreadDispatcher). Clear
+ * the interrupt (ClientContext::ClearInterrupt) once the result is destroyed: DuckDB only resets it when the next
+ * query starts.
+ */
+template <typename Result>
+bool
+InterruptIfOpen(duckdb::ClientContext &context, Result &result) {
+	if (!result.IsOpen()) {
+		return false;
+	}
+	context.Interrupt();
+	return true;
+}
+
+/*
+ * Raises the error of the pending interrupt that ends the query (see pg::QueryInterruptPending) as an exception. Must
+ * be called on the main thread, and only after DuckDB stopped executing the query: when the backend is terminated,
+ * Postgres exits the process from here, and no DuckDB thread may run a task of the query or wait for the main thread
+ * then.
+ */
+[[noreturn]] void ThrowQueryInterrupt(const char *name);
 
 duckdb::unique_ptr<duckdb::QueryResult> DuckDBQueryOrThrow(duckdb::ClientContext &context, const std::string &query);
 

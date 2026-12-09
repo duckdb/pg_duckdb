@@ -4,9 +4,11 @@
 
 #include "duckdb.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/storage/storage_extension.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 
 #include "pgduckdb/catalog/pgduckdb_storage.hpp"
 #include "pgduckdb/pg/guc.hpp"
@@ -14,6 +16,7 @@
 #include "pgduckdb/pg/string_utils.hpp"
 #include "pgduckdb/pg/transactions.hpp"
 #include "pgduckdb/pgduckdb_background_worker.hpp"
+#include "pgduckdb/pgduckdb_ca_certificate_fs.hpp"
 #include "pgduckdb/pgduckdb_fdw.hpp"
 #include "pgduckdb/pgduckdb_guc.hpp"
 #include "pgduckdb/pgduckdb_metadata_cache.hpp"
@@ -35,6 +38,7 @@ extern "C" {
 #include "lib/stringinfo.h"
 #include "miscadmin.h"        // superuser
 #include "nodes/value.h"      // strVal
+#include "storage/ipc.h"      // before_shmem_exit
 #include "utils/fmgrprotos.h" // pg_sequence_last_value
 #include "utils/lsyscache.h"  // get_relname_relid
 }
@@ -72,6 +76,16 @@ DidWrites(duckdb::ClientContext &context) {
 
 DuckDBManager DuckDBManager::manager_instance;
 
+/*
+ * Runs before ShutdownPostgres aborts the transaction when the backend exits, because callbacks run in the reverse
+ * order of registration. DuckDB threads that wait for the main thread to run their Postgres code give up then: when
+ * the backend exits because of a FATAL error raised in the middle of a DuckDB task, the main thread won't run it.
+ */
+static void
+DuckdbBeforeShmemExit(int /*code*/, Datum /*arg*/) {
+	MainThreadDispatcher::SetExiting();
+}
+
 template <typename T>
 std::string
 ToString(T value) {
@@ -88,9 +102,30 @@ ToString(char *value) {
 	config.SetOptionByName(#ddb_option_name, duckdb::Value(duckdb_##ddb_option_name));                                 \
 	elog(DEBUG2, "[PGDuckDB] Set DuckDB option: '" #ddb_option_name "'=%s", ToString(duckdb_##ddb_option_name).c_str());
 
+/*
+ * Creates the DuckDB instance of the backend. If that fails halfway, e.g. because a statement that configures the
+ * instance fails or is cancelled, the instance is destroyed again. Later queries of the session would otherwise use
+ * it as it is, without the settings that were not applied yet, such as the ones that restrict file access.
+ */
 void
 DuckDBManager::Initialize() {
+	try {
+		InitializeDatabase();
+	} catch (...) {
+		Reset();
+		throw;
+	}
+}
+
+void
+DuckDBManager::InitializeDatabase() {
 	elog(DEBUG2, "(PGDuckDB/DuckDBManager) Creating DuckDB instance");
+
+	static bool registered_exit_callback = false;
+	if (!registered_exit_callback) {
+		before_shmem_exit(DuckdbBeforeShmemExit, 0);
+		registered_exit_callback = true;
+	}
 
 	// Block signals before initializing DuckDB to ensure signal is handled by the Postgres main thread only
 	pgduckdb::ThreadSignalBlockGuard guard;
@@ -115,6 +150,7 @@ DuckDBManager::Initialize() {
 
 	SET_DUCKDB_OPTION(allow_unsigned_extensions);
 	SET_DUCKDB_OPTION(allow_community_extensions);
+	SET_DUCKDB_OPTION(allow_unredacted_secrets);
 	SET_DUCKDB_OPTION(autoinstall_known_extensions);
 	SET_DUCKDB_OPTION(autoload_known_extensions);
 	SET_DUCKDB_OPTION(temp_directory);
@@ -125,7 +161,7 @@ DuckDBManager::Initialize() {
 		// memory_unit_conversion_table in guc.c) to a string with the "MiB" suffix, as required by DuckDB's memory
 		// parser. This ensures the value is interpreted correctly by DuckDB.
 		std::string memory_limit = std::to_string(duckdb_maximum_memory) + "MiB";
-		config.options.maximum_memory = duckdb::DBConfig::ParseMemoryLimit(memory_limit);
+		config.options.maximum_memory = duckdb::DBConfig::ParseMemoryLimit(memory_limit).GetIndex();
 		elog(DEBUG2, "[PGDuckDB] Set DuckDB option: 'maximum_memory'=%dMB", duckdb_maximum_memory);
 	}
 	if (duckdb_max_temp_directory_size != NULL && strlen(duckdb_max_temp_directory_size) != 0) {
@@ -183,6 +219,8 @@ DuckDBManager::Initialize() {
 
 	database = new duckdb::DuckDB(connection_string, &config);
 
+	RegisterCACertificateFileSystem(*database->instance);
+
 	auto &dbconfig = duckdb::DBConfig::GetConfig(*database->instance);
 	duckdb::StorageExtension::Register(dbconfig, "pgduckdb", duckdb::make_shared_ptr<PostgresStorageExtension>());
 
@@ -190,21 +228,25 @@ DuckDBManager::Initialize() {
 	duckdb::OptimizerExtension::Register(dbconfig, UnsupportedTypeOptimizer::GetOptimizerExtension());
 
 	// Register pgduckdb as a loaded extension so it appears in duckdb_extensions()
-	auto &extension_manager = database->instance->GetExtensionManager();
-	auto extension_active_load = extension_manager.BeginLoad("pgduckdb");
-	D_ASSERT(extension_active_load);
-	duckdb::ExtensionInstallInfo extension_install_info;
-	extension_active_load->FinishLoad(extension_install_info);
+	{
+		// The active load holds the lock of the extension until it is destroyed, while duckdb_extensions() takes
+		// that lock while holding the lock of the client context. So it must be gone before we run any queries.
+		auto &extension_manager = database->instance->GetExtensionManager();
+		auto extension_active_load = extension_manager.BeginLoad(duckdb::ExtensionLoadOptions("pgduckdb"));
+		D_ASSERT(extension_active_load);
+		duckdb::ExtensionInstallInfo extension_install_info;
+		extension_active_load->FinishLoad(extension_install_info);
+	}
 
 	connection = duckdb::make_uniq<duckdb::Connection>(*database);
 
 	auto &context = *connection->context;
 
-	auto &db_manager = duckdb::DatabaseManager::Get(context);
-	default_dbname = db_manager.GetDefaultDatabase(context);
-	pgduckdb::DuckDBQueryOrThrow(context, "SET TimeZone =" + duckdb::KeywordHelper::WriteQuoted(pg_time_zone));
-	pgduckdb::DuckDBQueryOrThrow(context, "SET default_collation =" +
-	                                          duckdb::KeywordHelper::WriteQuoted(duckdb_default_collation));
+	default_dbname = duckdb::DatabaseManager::GetDefaultDatabase(context).GetIdentifierName();
+	pgduckdb::DuckDBQueryOrThrow(context,
+	                             "SET TimeZone =" + duckdb::KeywordHelper::WriteQuotedAndEscaped(pg_time_zone, '\''));
+	pgduckdb::DuckDBQueryOrThrow(context, "SET default_collation =" + duckdb::KeywordHelper::WriteQuotedAndEscaped(
+	                                                                      duckdb_default_collation, '\''));
 	pgduckdb::DuckDBQueryOrThrow(context, "ATTACH DATABASE 'pgduckdb' (TYPE pgduckdb)");
 	pgduckdb::DuckDBQueryOrThrow(context, "ATTACH DATABASE ':memory:' AS pg_temp;");
 
@@ -214,7 +256,7 @@ DuckDBManager::Initialize() {
 	if (pgduckdb::IsMotherDuckEnabled()) {
 		auto timeout = FindMotherDuckBackgroundCatalogRefreshInactivityTimeout();
 		if (timeout != nullptr) {
-			auto quoted_timeout = duckdb::KeywordHelper::WriteQuoted(timeout);
+			auto quoted_timeout = duckdb::KeywordHelper::WriteQuotedAndEscaped(timeout, '\'');
 			pgduckdb::DuckDBQueryOrThrow(context, "SET motherduck_background_catalog_refresh_inactivity_timeout=" +
 			                                          quoted_timeout);
 		}
@@ -239,7 +281,7 @@ DuckDBManager::Initialize() {
 		for (auto &dir : duckdb::StringUtil::Split(duckdb_allowed_directories, ',')) {
 			duckdb::StringUtil::Trim(dir);
 			if (!dir.empty()) {
-				dirs.push_back(duckdb::KeywordHelper::WriteQuoted(dir));
+				dirs.push_back(duckdb::KeywordHelper::WriteQuotedAndEscaped(dir, '\''));
 			}
 		}
 		if (!dirs.empty()) {
@@ -343,14 +385,15 @@ DuckDBManager::RefreshConnectionState(duckdb::ClientContext &context) {
 		 * connection will inherit these same filesystem restrictions.
 		 * This shouldn't be a problem in practice.
 		 */
-		pgduckdb::DuckDBQueryOrThrow(context, "SET disabled_filesystems=" +
-		                                          duckdb::KeywordHelper::WriteQuoted(disabled_filesystems));
+		pgduckdb::DuckDBQueryOrThrow(context,
+		                             "SET disabled_filesystems=" +
+		                                 duckdb::KeywordHelper::WriteQuotedAndEscaped(disabled_filesystems, '\''));
 	}
 
 	if (strlen(duckdb_azure_transport_option_type) > 0) {
-		pgduckdb::DuckDBQueryOrThrow(context,
-		                             "SET azure_transport_option_type=" +
-		                                 duckdb::KeywordHelper::WriteQuoted(duckdb_azure_transport_option_type));
+		pgduckdb::DuckDBQueryOrThrow(
+		    context, "SET azure_transport_option_type=" +
+		                 duckdb::KeywordHelper::WriteQuotedAndEscaped(duckdb_azure_transport_option_type, '\''));
 	}
 
 	const auto extensions_table_last_seq = GetSeqLastValue("extensions_table_seq");

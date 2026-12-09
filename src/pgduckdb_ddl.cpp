@@ -13,6 +13,7 @@ extern "C" {
 #include "access/relation.h"
 #include "catalog/pg_type.h"
 #include "commands/event_trigger.h"
+#include "commands/prepare.h"
 #include "fmgr.h"
 #include "catalog/pg_authid_d.h"
 #include "catalog/namespace.h"
@@ -486,6 +487,18 @@ DuckdbHandleDDLPre(PlannedStmt *pstmt, const char *query_string) {
 		char *access_method = stmt->into->accessMethod ? stmt->into->accessMethod : default_table_access_method;
 		bool is_duckdb_table = strcmp(access_method, "duckdb") == 0;
 		if (is_duckdb_table) {
+			/*
+			 * CREATE TABLE ... AS EXECUTE wraps the ExecuteStmt in a utility
+			 * Query. We need the actual SELECT query to create the table in
+			 * DuckDB (and to fill it), so this is not supported.
+			 */
+			Query *ctas_query = castNode(Query, stmt->query);
+			if (ctas_query->commandType == CMD_UTILITY && IsA(ctas_query->utilityStmt, ExecuteStmt)) {
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				                errmsg("CREATE TABLE ... AS EXECUTE is not supported for DuckDB tables"),
+				                errhint("Use CREATE TABLE ... AS SELECT instead.")));
+			}
+
 			if (pgduckdb::top_level_duckdb_ddl_type != pgduckdb::DDLType::NONE) {
 				ereport(ERROR, (errcode(ERRCODE_INVALID_TABLE_DEFINITION),
 				                errmsg("Only one DuckDB table can be created in a single statement")));
@@ -1057,13 +1070,55 @@ DuckdbHandleViewStmtPost(Node *parsetree) {
 	pgduckdb::ClaimCurrentCommandId(true);
 }
 
+/*
+ * The result columns of a query that reads DuckDB rows have placeholder types
+ * (duckdb.unresolved_type or duckdb.row) until DuckDB plans the query, which
+ * returns the actual types, possibly even a different number of columns. A
+ * prepared statement describes its result with the placeholder types though,
+ * so EXECUTE can never work: Postgres errors out because the result does not
+ * match, and older Postgres versions crash because they don't check this
+ * (#1018). So we reject such prepared statements right away with a hint.
+ */
+static void
+CheckPreparedStatementResultTypes(const char *name) {
+	PreparedStatement *prepared = FetchPreparedStatement(name, true);
+	TupleDesc result_desc = prepared->plansource->resultDesc;
+	if (!result_desc) {
+		return;
+	}
+
+	for (int i = 0; i < result_desc->natts; i++) {
+		Form_pg_attribute attr = TupleDescAttr(result_desc, i);
+		if (!pgduckdb_is_unresolved_type(attr->atttypid) && !pgduckdb_is_duckdb_row(attr->atttypid)) {
+			continue;
+		}
+
+		char *column_name = pstrdup(NameStr(attr->attname));
+		char *type_name = format_type_be(attr->atttypid);
+		/* Prepared statements are not transactional, so it would stay around */
+		DropPreparedStatement(name, false);
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+		                errmsg("(PGDuckDB/PREPARE) Prepared statements cannot return column \"%s\" of type %s",
+		                       column_name, type_name),
+		                errdetail("The actual type of such a column is only known when DuckDB executes the query."),
+		                errhint("Cast the column to its actual type, e.g. r['column']::int, and list the columns of a "
+		                        "DuckDB row instead of using *.")));
+	}
+}
+
 static void
 DuckdbUtilityHook_Cpp(PlannedStmt *pstmt, const char *query_string, bool read_only_tree, ProcessUtilityContext context,
                       ParamListInfo params, struct QueryEnvironment *query_env, DestReceiver *dest,
                       QueryCompletion *qc) {
 	Node *parsetree = pstmt->utilityStmt;
 	if (IsA(parsetree, CopyStmt)) {
-		auto copy_query = PostgresFunctionGuard(MakeDuckdbCopyQuery, pstmt, query_string, query_env);
+		/*
+		 * No PostgresFunctionGuard: it would hold the GlobalProcessLock while
+		 * MakeDuckdbCopyQuery plans the query, which also prepares it in
+		 * DuckDB. And there's no need for it, MakeDuckdbCopyQuery is plain C
+		 * and its errors can be raised from here.
+		 */
+		const char *copy_query = MakeDuckdbCopyQuery(pstmt, query_string, query_env);
 		if (copy_query) {
 			auto res = pgduckdb::DuckDBQueryOrThrow(copy_query);
 			auto chunk = res->Fetch();
@@ -1092,6 +1147,10 @@ DuckdbUtilityHook_Cpp(PlannedStmt *pstmt, const char *query_string, bool read_on
 	prev_process_utility_hook(pstmt, query_string, read_only_tree, context, params, query_env, dest, qc);
 	if (needs_to_run_post) {
 		DuckdbHandleDDLPost(pstmt);
+	}
+
+	if (IsA(parsetree, PrepareStmt)) {
+		CheckPreparedStatementResultTypes(castNode(PrepareStmt, parsetree)->name);
 	}
 
 	pgduckdb::SetStatementTopLevel(prev_top_level_ddl);
@@ -1158,13 +1217,25 @@ DuckdbInitUtilityHook() {
 	ProcessUtility_hook = DuckdbUtilityHook;
 }
 
+namespace pgduckdb {
 /*
- * Truncates the given table in DuckDB.
+ * Truncates the given table in DuckDB, throwing a C++ exception on failure.
+ */
+void
+TruncateDuckdbTable(Oid relation_oid) {
+	auto name = PostgresFunctionGuard(pgduckdb_relation_name, relation_oid);
+	DuckDBQueryOrThrow(std::string("TRUNCATE ") + name);
+}
+} // namespace pgduckdb
+
+/*
+ * Truncates the given table in DuckDB. This is called from Table AM callbacks
+ * (e.g. during ON COMMIT DELETE ROWS processing), so any C++ exception needs
+ * to be converted to a Postgres error.
  */
 void
 DuckdbTruncateTable(Oid relation_oid) {
-	auto name = PostgresFunctionGuard(pgduckdb_relation_name, relation_oid);
-	pgduckdb::DuckDBQueryOrThrow(std::string("TRUNCATE ") + name);
+	InvokeCPPFunc(pgduckdb::TruncateDuckdbTable, relation_oid);
 }
 
 /*
@@ -1278,6 +1349,16 @@ DECLARE_PG_FUNCTION(duckdb_create_table_trigger) {
 	Oid relid = DatumGetObjectId(relid_datum);
 	bool is_temporary = DatumGetBool(is_temporary_datum);
 
+	OnCommitAction on_commit;
+	if (IsA(parsetree, CreateStmt)) {
+		on_commit = castNode(CreateStmt, parsetree)->oncommit;
+	} else if (IsA(parsetree, CreateTableAsStmt)) {
+		on_commit = castNode(CreateTableAsStmt, parsetree)->into->onCommit;
+	} else {
+		elog(ERROR, "Unexpected parsetree type: %d", nodeTag(parsetree));
+	}
+	CheckOnCommitSupport(on_commit);
+
 	/*
 	 * We track the table oid in duckdb.tables so we can later check in our
 	 * duckdb_drop_trigger if the table was created using the duckdb access
@@ -1285,7 +1366,7 @@ DECLARE_PG_FUNCTION(duckdb_create_table_trigger) {
 	 * temporary_duckdb_tables for more details.
 	 */
 	if (is_temporary) {
-		pgduckdb::RegisterDuckdbTempTable(relid);
+		pgduckdb::RegisterDuckdbTempTable(relid, on_commit == ONCOMMIT_DELETE_ROWS);
 	} else {
 		if (!pgduckdb::IsMotherDuckEnabled()) {
 			elog(ERROR, "Only TEMP tables are supported in DuckDB if MotherDuck support is not enabled");
@@ -1344,16 +1425,6 @@ DECLARE_PG_FUNCTION(duckdb_create_table_trigger) {
 	}
 
 	pgduckdb::ClaimCurrentCommandId(true);
-
-	if (IsA(parsetree, CreateStmt)) {
-		auto stmt = castNode(CreateStmt, parsetree);
-		CheckOnCommitSupport(stmt->oncommit);
-	} else if (IsA(parsetree, CreateTableAsStmt)) {
-		auto stmt = castNode(CreateTableAsStmt, parsetree);
-		CheckOnCommitSupport(stmt->into->onCommit);
-	} else {
-		elog(ERROR, "Unexpected parsetree type: %d", nodeTag(parsetree));
-	}
 
 	/*
 	 * pgduckdb_get_tabledef does a bunch of checks to see if creating the
@@ -1631,7 +1702,7 @@ DECLARE_PG_FUNCTION(duckdb_drop_trigger) {
 		}
 		char *table_name = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 2);
 		pgduckdb::DuckDBQueryOrThrow(*connection,
-		                             std::string("DROP TABLE pg_temp.main.") + quote_identifier(table_name));
+		                             std::string("DROP TABLE IF EXISTS pg_temp.main.") + quote_identifier(table_name));
 		pgduckdb::UnregisterDuckdbTempTable(relid);
 		deleted_duckdb_relations++;
 	}
