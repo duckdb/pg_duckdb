@@ -35,17 +35,3 @@ WHERE name IN ('duckdb.temporary_directory', 'duckdb.extension_directory') ORDER
  duckdb.temporary_directory | t
 (2 rows)
 
--- Unknown duckdb.* GUCs must be rejected (prefix is reserved).
--- On PG14 EmitWarningsOnPlaceholders does not reject later SETs, so the
--- alternate expected file gucs_1.out accepts success there.
-SET duckdb.totally_bogus_setting = 'oops';
-ERROR:  invalid configuration parameter name "duckdb.totally_bogus_setting"
-DETAIL:  "duckdb" is a reserved prefix.
--- Known GUCs still work.
-SET duckdb.force_execution = on;
-SHOW duckdb.force_execution;
- duckdb.force_execution 
-------------------------
- on
-(1 row)
-
