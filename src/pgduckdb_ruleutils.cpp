@@ -1314,8 +1314,13 @@ struct PGDuckDBGetOperExprContext {
 	bool is_negated;
 };
 
+static bool
+IsIntegerType(Oid type_oid) {
+	return type_oid == INT2OID || type_oid == INT4OID || type_oid == INT8OID;
+}
+
 void *
-pg_duckdb_get_oper_expr_make_ctx(const char *op_name, Node **, Node **arg2) {
+pg_duckdb_get_oper_expr_make_ctx(const char *op_name, Node **arg1, Node **arg2) {
 	auto ctx = (PGDuckDBGetOperExprContext *)palloc0(sizeof(PGDuckDBGetOperExprContext));
 	ctx->pg_op_name = op_name;
 	ctx->is_likeish_op = false;
@@ -1338,6 +1343,13 @@ pg_duckdb_get_oper_expr_make_ctx(const char *op_name, Node **, Node **arg2) {
 		ctx->duckdb_op_name = "ILIKE";
 		ctx->is_likeish_op = true;
 		ctx->is_negated = true;
+	} else if (AreStringEqual(op_name, "/") && IsIntegerType(exprType(*arg1)) && IsIntegerType(exprType(*arg2))) {
+		/*
+		 * Postgres divides two integers with an integer division that
+		 * truncates towards zero. The / operator of DuckDB always does a
+		 * floating point division, its integer division operator is //.
+		 */
+		ctx->duckdb_op_name = "//";
 	}
 
 	if (ctx->is_likeish_op && IsA(*arg2, FuncExpr)) {
