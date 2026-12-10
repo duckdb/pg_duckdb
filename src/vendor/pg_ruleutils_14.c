@@ -9891,12 +9891,19 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
 		Oid			rettype = expr->funcresulttype;
 		int32		coercedTypmod;
 
+		const char *duckdb_coercion_suffix;
+
 		/* Get the typmod if this is a length-coercion function */
 		(void) exprIsLengthCoercion((Node *) expr, &coercedTypmod);
+
+		duckdb_coercion_suffix = pgduckdb_length_coercion_prefix(buf, expr, &coercedTypmod);
 
 		get_coercion_expr(arg, context,
 						  rettype, coercedTypmod,
 						  (Node *) expr);
+
+		if (duckdb_coercion_suffix)
+			appendStringInfoString(buf, duckdb_coercion_suffix);
 
 		return;
 	}
