@@ -266,8 +266,13 @@ EntrenchColumnsFromCall(Query *query, const char *function_call, const char **qu
 	pgduckdb::IsAllowedStatement(query, true);
 	PlannedStmt *plan = DuckdbPlanNode(query, CURSOR_OPT_PARALLEL_OK, true);
 
-	/* This is where our custom code starts again */
-	List *target_list = plan->planTree->targetlist;
+	/*
+	 * This is where our custom code starts again. We use the target list of
+	 * the scan and not the one of the plan, because the DuckDB table should
+	 * get the types that DuckDB derived for the columns, while the plan casts
+	 * those to the types that Postgres derived.
+	 */
+	List *target_list = castNode(CustomScan, plan->planTree)->custom_scan_tlist;
 
 	StringInfo buf = makeStringInfo();
 	appendStringInfo(buf, "SELECT ");
