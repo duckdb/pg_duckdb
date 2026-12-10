@@ -21,6 +21,7 @@ test: extensions
 test: create_extension_in_xact
 test: foreign_data_wrapper
 test: function
+test: guc_reserved_prefix
 test: gucs
 test: hugeint_conversion
 test: issue_410
