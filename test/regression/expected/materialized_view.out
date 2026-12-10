@@ -269,24 +269,25 @@ SELECT count(*), count(amount), count(fees), count(currency), round(sum(amount):
 (1 row)
 
 ANALYZE mv_numeric_pg;
--- Same for CREATE TABLE AS
+-- CREATE TABLE AS does plan the query, so its columns get the types that
+-- Postgres derived for it, and the DOUBLE values are converted to those.
 CREATE TABLE ctas_numeric AS
 SELECT DISTINCT ON (grp) grp, id, amount, fees, currency FROM t_numeric ORDER BY grp, id DESC;
 SELECT attname, atttypid::regtype FROM pg_attribute
 WHERE attrelid = 'ctas_numeric'::regclass AND attnum > 0 ORDER BY attnum;
- attname  |     atttypid     
-----------+------------------
+ attname  | atttypid 
+----------+----------
  grp      | text
  id       | integer
- amount   | double precision
- fees     | double precision
+ amount   | numeric
+ fees     | numeric
  currency | text
 (5 rows)
 
 SELECT count(*), count(amount), count(fees), count(currency), round(sum(amount)::numeric, 2), round(sum(fees)::numeric, 2) FROM ctas_numeric;
- count | count | count | count |  round  | round 
--------+-------+-------+-------+---------+-------
-    50 |    50 |    50 |    50 | 2561.20 | 37.25
+ count | count | count | count | round  | round 
+-------+-------+-------+-------+--------+-------
+    50 |    50 |    50 |    50 | 2561.2 | 37.25
 (1 row)
 
 ANALYZE ctas_numeric;

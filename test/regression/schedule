@@ -69,6 +69,7 @@ test: transactions
 test: type_support
 test: numeric_constants
 test: integer_division
+test: result_types
 test: union_functions
 test: map_functions
 test: map_functions_comprehensive
