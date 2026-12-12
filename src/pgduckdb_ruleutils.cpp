@@ -99,6 +99,53 @@ pgduckdb_is_fake_type(Oid type_oid) {
 	return false;
 }
 
+/*
+ * DuckDB accepts a cast to varchar(n) or char(n), but it ignores the length:
+ * its VARCHAR is always unlimited. An explicit cast to such a type truncates
+ * the string to n characters in Postgres, so instead of only the cast we
+ * generate an expression that does the same in DuckDB:
+ *
+ * s::varchar(2)  ->  left((s)::character varying, 2)
+ * s::char(2)     ->  rtrim(left((s)::bpchar, 2), ' ')
+ *
+ * Like Postgres, left() counts characters and not bytes. A char(n) is not
+ * padded but stripped of its trailing spaces, because that is what such a
+ * value looks like in DuckDB: we also strip the padding when DuckDB reads a
+ * char(n) column from a Postgres table, and Postgres ignores trailing spaces
+ * of a char(n) anyway. A result column of such a type is padded again when it
+ * gets back to Postgres.
+ *
+ * This is called with the function expression of a cast and with the type
+ * modifier that it applies, right before the cast itself is deparsed. If it
+ * is such a length coercion, this appends the start of the expression to the
+ * buffer, clears the type modifier so that the cast is deparsed without it,
+ * and returns the end of the expression, which the caller has to append after
+ * the cast. Otherwise it returns NULL.
+ *
+ * Only explicit casts truncate. An assignment cast throws an error when the
+ * string is too long, which this cannot express, so those are left alone.
+ */
+const char *
+pgduckdb_length_coercion_prefix(StringInfo buf, FuncExpr *expr, int32 *typmod) {
+	if (expr->funcformat != COERCE_EXPLICIT_CAST || *typmod < (int32)VARHDRSZ) {
+		return NULL;
+	}
+
+	int32 max_length = *typmod - VARHDRSZ;
+	switch (expr->funcresulttype) {
+	case VARCHAROID:
+		appendStringInfoString(buf, "left(");
+		*typmod = -1;
+		return psprintf(", %d)", max_length);
+	case BPCHAROID:
+		appendStringInfoString(buf, "rtrim(left(");
+		*typmod = -1;
+		return psprintf(", %d), ' ')", max_length);
+	default:
+		return NULL;
+	}
+}
+
 static bool
 pgduckdb_is_duckdb_subscript_type(Oid type_oid) {
 	if (pgduckdb_is_unresolved_type(type_oid)) {

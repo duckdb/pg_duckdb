@@ -20,6 +20,7 @@ const char *pgduckdb_db_and_schema_string(const char *postgres_schema_name, cons
 bool pgduckdb_is_duckdb_row(Oid type_oid);
 bool pgduckdb_is_unresolved_type(Oid type_oid);
 bool pgduckdb_is_fake_type(Oid type_oid);
+const char *pgduckdb_length_coercion_prefix(StringInfo buf, FuncExpr *expr, int32 *typmod);
 bool pgduckdb_var_is_duckdb_row(Var *var);
 bool pgduckdb_func_returns_duckdb_row(RangeTblFunction *rtfunc);
 Var *pgduckdb_duckdb_subscript_var(Expr *expr);
