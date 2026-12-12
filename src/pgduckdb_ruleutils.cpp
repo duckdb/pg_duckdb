@@ -16,6 +16,7 @@ extern "C" {
 #include "catalog/pg_collation.h"
 #include "commands/dbcommands.h"
 #include "commands/tablecmds.h"
+#include "datatype/timestamp.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
 #include "lib/stringinfo.h"
@@ -100,13 +101,63 @@ pgduckdb_is_fake_type(Oid type_oid) {
 }
 
 /*
- * DuckDB accepts a cast to varchar(n) or char(n), but it ignores the length:
- * its VARCHAR is always unlimited. An explicit cast to such a type truncates
- * the string to n characters in Postgres, so instead of only the cast we
- * generate an expression that does the same in DuckDB:
+ * Returns true if the function expression of a cast, that applies the given
+ * type modifier, is a length coercion that DuckDB does not do like Postgres
+ * does, and that we therefore deparse as a different expression than only the
+ * cast. See pgduckdb_apply_length_coercion for those expressions.
+ */
+static bool
+IsRewrittenLengthCoercion(FuncExpr *expr, int32 typmod) {
+	switch (expr->funcresulttype) {
+	case VARCHAROID:
+	case BPCHAROID:
+		/*
+		 * Only explicit casts truncate. An assignment cast throws an error
+		 * when the string is too long, which we cannot express, so those are
+		 * left alone.
+		 */
+		return expr->funcformat == COERCE_EXPLICIT_CAST && typmod >= (int32)VARHDRSZ;
+	case TIMESTAMPOID:
+	case TIMESTAMPTZOID:
+		return typmod >= 0 && typmod <= MAX_TIMESTAMP_PRECISION;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Returns the type modifier to deparse the cast with, for the function
+ * expression of a cast that applies the given type modifier. That is no type
+ * modifier at all for a length coercion that pgduckdb_apply_length_coercion
+ * deparses as a different expression.
+ */
+int32
+pgduckdb_length_coercion_cast_typmod(FuncExpr *expr, int32 typmod) {
+	return IsRewrittenLengthCoercion(expr, typmod) ? -1 : typmod;
+}
+
+/*
+ * DuckDB does not apply the type modifier of some types like Postgres does:
  *
- * s::varchar(2)  ->  left((s)::character varying, 2)
- * s::char(2)     ->  rtrim(left((s)::bpchar, 2), ' ')
+ * - It accepts a cast to varchar(n) or char(n), but it ignores the length: its
+ *   VARCHAR is always unlimited. In Postgres an explicit cast to such a type
+ *   truncates the string to n characters.
+ * - It casts a timestamp(p) to a type that stores seconds (p = 0),
+ *   milliseconds (p = 1 to 3) or microseconds (p = 4 to 6), so the fraction
+ *   is only rounded to 0, 3 or 6 digits, and it does not accept a precision
+ *   for timestamptz at all. Postgres rounds the fraction to p digits.
+ *
+ * So instead of only the cast we generate an expression that does the same in
+ * DuckDB as the cast does in Postgres:
+ *
+ * s::varchar(2)     ->  left((s)::character varying, 2)
+ * s::char(2)        ->  rtrim(left((s)::bpchar, 2), ' ')
+ * t::timestamp(2)   ->  (CASE WHEN isfinite(T)
+ *                             THEN make_timestamp(round(epoch_us(T) - E, -4) + E)
+ *                             ELSE T END)
+ *                       where T is (t)::timestamp without time zone
+ *                       and E is 946684800000000
+ * t::timestamptz(2) ->  the same with make_timestamptz
  *
  * Like Postgres, left() counts characters and not bytes. A char(n) is not
  * padded but stripped of its trailing spaces, because that is what such a
@@ -115,35 +166,58 @@ pgduckdb_is_fake_type(Oid type_oid) {
  * of a char(n) anyway. A result column of such a type is padded again when it
  * gets back to Postgres.
  *
- * This is called with the function expression of a cast and with the type
- * modifier that it applies, right before the cast itself is deparsed. If it
- * is such a length coercion, this appends the start of the expression to the
- * buffer, clears the type modifier so that the cast is deparsed without it,
- * and returns the end of the expression, which the caller has to append after
- * the cast. Otherwise it returns NULL.
+ * Postgres rounds a timestamp half away from zero, where zero is its epoch
+ * 2000-01-01 (see AdjustTimestampForTypmod), which matters for a timestamp
+ * before that date that is exactly halfway. So we subtract that epoch (E, in
+ * microseconds since 1970) from the microseconds since 1970, and round()
+ * with a negative number of digits does the same with that integer. Infinite
+ * timestamps don't have an epoch, and stay as they are.
  *
- * Only explicit casts truncate. An assignment cast throws an error when the
- * string is too long, which this cannot express, so those are left alone.
+ * This is called with the function expression of a cast and the type modifier
+ * that it applies, right after the cast itself was deparsed with the type
+ * modifier that pgduckdb_length_coercion_cast_typmod returned. cast_start is
+ * the position in the buffer where the deparsed cast starts. We replace it
+ * with the expression, in which the deparsed cast can be needed several times.
  */
-const char *
-pgduckdb_length_coercion_prefix(StringInfo buf, FuncExpr *expr, int32 *typmod) {
-	if (expr->funcformat != COERCE_EXPLICIT_CAST || *typmod < (int32)VARHDRSZ) {
-		return NULL;
+void
+pgduckdb_apply_length_coercion(StringInfo buf, int cast_start, FuncExpr *expr, int32 typmod) {
+	if (!IsRewrittenLengthCoercion(expr, typmod)) {
+		return;
 	}
 
-	int32 max_length = *typmod - VARHDRSZ;
+	char *cast = pstrdup(buf->data + cast_start);
+	buf->len = cast_start;
+	buf->data[buf->len] = '\0';
+
 	switch (expr->funcresulttype) {
 	case VARCHAROID:
-		appendStringInfoString(buf, "left(");
-		*typmod = -1;
-		return psprintf(", %d)", max_length);
+		appendStringInfo(buf, "left(%s, %d)", cast, typmod - (int32)VARHDRSZ);
+		break;
 	case BPCHAROID:
-		appendStringInfoString(buf, "rtrim(left(");
-		*typmod = -1;
-		return psprintf(", %d), ' ')", max_length);
-	default:
-		return NULL;
+		appendStringInfo(buf, "rtrim(left(%s, %d), ' ')", cast, typmod - (int32)VARHDRSZ);
+		break;
+	case TIMESTAMPOID:
+	case TIMESTAMPTZOID: {
+		/* Microseconds are all that a timestamp has, so nothing to round */
+		if (typmod == MAX_TIMESTAMP_PRECISION) {
+			appendStringInfoString(buf, cast);
+			break;
+		}
+
+		const char *make_timestamp = expr->funcresulttype == TIMESTAMPOID ? "make_timestamp" : "make_timestamptz";
+		int64 postgres_epoch = (int64)(POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * USECS_PER_DAY;
+		appendStringInfo(buf,
+		                 "(CASE WHEN isfinite(%s) THEN %s(round(epoch_us(%s) - " INT64_FORMAT ", %d) + " INT64_FORMAT
+		                 ") ELSE %s END)",
+		                 cast, make_timestamp, cast, postgres_epoch, typmod - MAX_TIMESTAMP_PRECISION, postgres_epoch,
+		                 cast);
+		break;
 	}
+	default:
+		break;
+	}
+
+	pfree(cast);
 }
 
 static bool
