@@ -192,6 +192,37 @@ ReaderForFormat(const char *format) {
 	return nullptr;
 }
 
+bool
+EndsWith(const char *value, size_t len, const char *suffix) {
+	size_t suffix_len = strlen(suffix);
+	return len >= suffix_len && pg_strncasecmp(value + len - suffix_len, suffix, suffix_len) == 0;
+}
+
+/*
+ * Returns the DuckDB table function that reads the location according to its
+ * file extension, or nullptr if the extension doesn't tell. These are the
+ * extensions that DuckDB itself recognizes in "FROM 'file.csv'".
+ */
+const char *
+ReaderForLocation(const char *location) {
+	size_t len = strlen(location);
+	if (EndsWith(location, len, ".gz")) {
+		len -= 3;
+	} else if (EndsWith(location, len, ".zst")) {
+		len -= 4;
+	}
+
+	if (EndsWith(location, len, ".parquet")) {
+		return "read_parquet";
+	} else if (EndsWith(location, len, ".csv") || EndsWith(location, len, ".tsv")) {
+		return "read_csv";
+	} else if (EndsWith(location, len, ".json") || EndsWith(location, len, ".jsonl") ||
+	           EndsWith(location, len, ".ndjson")) {
+		return "read_json";
+	}
+	return nullptr;
+}
+
 /* Appends the "options" of a foreign table as named parameters of a DuckDB table function. */
 void
 AppendReaderOptions(StringInfo buf, const char *options) {
@@ -296,7 +327,17 @@ ForeignTableReader(const char *location, const char *format, const char *reader)
 		return reader;
 	}
 
-	return format_reader != nullptr ? format_reader : "read_parquet";
+	if (format_reader != nullptr) {
+		return format_reader;
+	}
+
+	const char *location_reader = ReaderForLocation(location);
+	if (location_reader == nullptr) {
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+		                errmsg("Cannot tell the format of location '%s' of a duckdb foreign table", location),
+		                errhint("Set the format option, supported formats are parquet, csv, and json.")));
+	}
+	return location_reader;
 }
 
 void

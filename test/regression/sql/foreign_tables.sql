@@ -193,6 +193,19 @@ WHERE attrelid = 'ft_nested_options'::regclass AND attnum > 0 ORDER BY attnum;
 SELECT kind, count(*), max(sepal_length) FROM ft_nested_options GROUP BY kind ORDER BY kind;
 DROP FOREIGN TABLE ft_nested_options;
 
+-- Without a format the reader follows from the file extension of the location
+CREATE FOREIGN TABLE ft_extension () SERVER duckdb OPTIONS (location '../../data/iris.csv');
+SELECT ftoptions FROM pg_foreign_table WHERE ftrelid = 'ft_extension'::regclass;
+SELECT count(*), max("sepal.length") FROM ft_extension;
+-- Also when the reader that was stored for the table is dropped
+ALTER FOREIGN TABLE ft_extension OPTIONS (SET location '../../data/iris.parquet', DROP reader);
+SELECT ftoptions FROM pg_foreign_table WHERE ftrelid = 'ft_extension'::regclass;
+SELECT count(*), max("sepal.length") FROM ft_extension;
+ALTER FOREIGN TABLE ft_extension OPTIONS (SET location '../../data/iris');
+DROP FOREIGN TABLE ft_extension;
+CREATE FOREIGN TABLE ft_extension () SERVER duckdb OPTIONS (location '../../data/*');
+CREATE FOREIGN TABLE ft_extension () SERVER duckdb OPTIONS (location '../../data/missing.JSON.gz');
+
 -- pg_dump writes the options as they are stored, so with the reader
 CREATE FOREIGN TABLE ft_dumped ("sepal.length" double precision, variety text)
   SERVER duckdb

@@ -385,6 +385,46 @@ SELECT kind, count(*), max(sepal_length) FROM ft_nested_options GROUP BY kind OR
 (3 rows)
 
 DROP FOREIGN TABLE ft_nested_options;
+-- Without a format the reader follows from the file extension of the location
+CREATE FOREIGN TABLE ft_extension () SERVER duckdb OPTIONS (location '../../data/iris.csv');
+SELECT ftoptions FROM pg_foreign_table WHERE ftrelid = 'ft_extension'::regclass;
+                   ftoptions                    
+------------------------------------------------
+ {location=../../data/iris.csv,reader=read_csv}
+(1 row)
+
+SELECT count(*), max("sepal.length") FROM ft_extension;
+ count | max 
+-------+-----
+   150 | 7.9
+(1 row)
+
+-- Also when the reader that was stored for the table is dropped
+ALTER FOREIGN TABLE ft_extension OPTIONS (SET location '../../data/iris.parquet', DROP reader);
+SELECT ftoptions FROM pg_foreign_table WHERE ftrelid = 'ft_extension'::regclass;
+             ftoptions              
+------------------------------------
+ {location=../../data/iris.parquet}
+(1 row)
+
+SELECT count(*), max("sepal.length") FROM ft_extension;
+ count | max 
+-------+-----
+   150 | 7.9
+(1 row)
+
+ALTER FOREIGN TABLE ft_extension OPTIONS (SET location '../../data/iris');
+ERROR:  Cannot tell the format of location '../../data/iris' of a duckdb foreign table
+HINT:  Set the format option, supported formats are parquet, csv, and json.
+DROP FOREIGN TABLE ft_extension;
+CREATE FOREIGN TABLE ft_extension () SERVER duckdb OPTIONS (location '../../data/*');
+ERROR:  Cannot tell the format of location '../../data/*' of a duckdb foreign table
+HINT:  Set the format option, supported formats are parquet, csv, and json.
+CREATE FOREIGN TABLE ft_extension () SERVER duckdb OPTIONS (location '../../data/missing.JSON.gz');
+ERROR:  (PGDuckDB/DuckdbUtilityHook_Cpp) IO Error: Could not infer the columns of the foreign table: No files found that match the pattern "../../data/missing.JSON.gz"
+
+LINE 1: SELECT * FROM read_json('../../data/missing.JSON.gz') LIMIT 0
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 -- pg_dump writes the options as they are stored, so with the reader
 CREATE FOREIGN TABLE ft_dumped ("sepal.length" double precision, variety text)
   SERVER duckdb

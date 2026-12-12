@@ -15,8 +15,9 @@ bool pgduckdb_is_foreign_relation(Oid relation_oid);
 /*
  * Checks the "location", "format" and "reader" options of a foreign table and
  * returns the DuckDB table function that reads it. Only the location is
- * required, the others are nullptr when they are not set. Raises an error if
- * the options are not valid.
+ * required, the others are nullptr when they are not set. Without them the
+ * function follows from the file extension of the location. Raises an error
+ * if the options are not valid.
  */
 const char *ForeignTableReader(const char *location, const char *format, const char *reader);
 
