@@ -87,7 +87,7 @@ struct {
 	Oid map_array_oid;
 	/* The OID of the duckdb._variant type */
 	Oid variant_array_oid;
-	/* The OID of the duckdb.json */
+	/* The OID of the duckdb.any_json type */
 	Oid json_oid;
 	/* The OID of the duckdb Table Access Method */
 	Oid table_am_oid;
@@ -345,7 +345,15 @@ IsExtensionRegistered() {
 		cache.variant_array_oid =
 		    GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("_variant"), cache.schema_oid);
 
-		cache.json_oid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("json"), cache.schema_oid);
+		cache.json_oid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("any_json"), cache.schema_oid);
+		if (cache.json_oid == InvalidOid) {
+			/*
+			 * The type was called duckdb.json before version 1.3.0 of the
+			 * extension. That is still its name when the new library is
+			 * loaded but ALTER EXTENSION pg_duckdb UPDATE did not run yet.
+			 */
+			cache.json_oid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("json"), cache.schema_oid);
+		}
 
 		if (duckdb_postgres_role[0] != '\0') {
 			cache.postgres_role_oid =
