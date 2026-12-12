@@ -21,7 +21,6 @@ extern "C" {
 #include "optimizer/pathnode.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
-#include "utils/jsonb.h"
 
 #include "pgduckdb/vendor/pg_list.hpp"
 }
@@ -283,12 +282,8 @@ ValidateForeignTableOptions(List *options_list, Oid context) {
 			reader = value;
 		} else if (strcmp(def->defname, "format") == 0) {
 			format = value;
-		} else if (strcmp(def->defname, "options") == 0 && *value) {
-			// Validate that 'options' is a JSON object
-			Jsonb *options = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(value)));
-			if (!JB_ROOT_IS_OBJECT(options)) {
-				elog(ERROR, "Option 'options' of a duckdb foreign table must be a JSON object");
-			}
+		} else if (strcmp(def->defname, "options") == 0) {
+			pgduckdb::ValidateForeignTableReaderOptions(value);
 		}
 	}
 

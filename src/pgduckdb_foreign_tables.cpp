@@ -7,8 +7,9 @@ extern "C" {
 #include "commands/defrem.h"
 #include "foreign/foreign.h"
 #include "lib/stringinfo.h"
+#include "miscadmin.h"
 #include "utils/builtins.h"
-#include "utils/jsonb.h"
+#include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
 }
 
@@ -26,85 +27,195 @@ extern "C" {
 
 namespace {
 
-/* Appends the JSON object as named parameters of a DuckDB table function. */
+/*
+ * Appends a string as a DuckDB string constant. Other than the constants that
+ * quote_literal_cstr creates, these never need the E'' syntax, because a
+ * backslash has no special meaning in them.
+ */
 void
-AppendDuckdbOptions(StringInfo buf, Jsonb *options) {
+AppendStringConstant(StringInfo buf, const char *value) {
+	appendStringInfoChar(buf, '\'');
+	for (const char *c = value; *c != '\0'; c++) {
+		if (*c == '\'') {
+			appendStringInfoChar(buf, '\'');
+		}
+		appendStringInfoChar(buf, *c);
+	}
+	appendStringInfoChar(buf, '\'');
+}
+
+/*
+ * The "options" of a foreign table are a JSON object with the named
+ * parameters of the DuckDB table function that reads it. The functions below
+ * turn that JSON text into DuckDB syntax, for example
+ *
+ *   {"header": true, "names": ["a", "b"], "types": {"a": "INTEGER"}}
+ *
+ * becomes
+ *
+ *   , "header" = true, "names" = ['a', 'b'], "types" = {'a': 'INTEGER'}
+ *
+ * They walk over the text instead of using jsonb, because jsonb does not keep
+ * the order of the keys of an object. That order matters for a DuckDB struct,
+ * e.g. for the "columns" parameter of read_csv. The text is checked with
+ * json_in before, so the errors for malformed JSON below are not expected to
+ * be reached. What ends up in the query does not depend on that: it's only
+ * string constants, numbers, the keywords true, false and NULL, and names
+ * that are checked to be plain identifiers.
+ */
+void
+SkipJsonWhitespace(const char *&pos) {
+	while (*pos == ' ' || *pos == '\t' || *pos == '\n' || *pos == '\r') {
+		pos++;
+	}
+}
+
+void
+ExpectJsonChar(const char *&pos, char expected) {
+	SkipJsonWhitespace(pos);
+	if (*pos != expected) {
+		elog(ERROR, "malformed JSON in the options of a DuckDB foreign table");
+	}
+	pos++;
+}
+
+/* Returns the value of the JSON string that starts at pos, and moves pos past it. */
+char *
+TakeJsonString(const char *&pos) {
+	SkipJsonWhitespace(pos);
+	const char *start = pos;
+	ExpectJsonChar(pos, '"');
+	while (*pos != '"') {
+		if (*pos == '\\') {
+			pos++;
+		}
+		if (*pos == '\0') {
+			elog(ERROR, "malformed JSON in the options of a DuckDB foreign table");
+		}
+		pos++;
+	}
+	pos++;
+
+	/* Leave resolving the escape sequences of the string to Postgres */
+	char *array = psprintf("[%.*s]", (int)(pos - start), start);
+	Datum json = DirectFunctionCall1(json_in, CStringGetDatum(array));
+	return TextDatumGetCString(DirectFunctionCall2(json_array_element_text, json, Int32GetDatum(0)));
+}
+
+/* Appends the JSON value that starts at pos as a DuckDB value, and moves pos past it. */
+void
+AppendJsonValue(StringInfo buf, const char *&pos) {
+	check_stack_depth();
+	SkipJsonWhitespace(pos);
+
+	if (*pos == '"') {
+		AppendStringConstant(buf, TakeJsonString(pos));
+	} else if (*pos == '[' || *pos == '{') {
+		/* An array becomes a list, an object becomes a struct */
+		bool is_object = *pos == '{';
+		char end = is_object ? '}' : ']';
+		appendStringInfoChar(buf, *pos++);
+		SkipJsonWhitespace(pos);
+		for (bool first = true; *pos != end; first = false) {
+			if (!first) {
+				ExpectJsonChar(pos, ',');
+				appendStringInfoString(buf, ", ");
+			}
+			if (is_object) {
+				AppendStringConstant(buf, TakeJsonString(pos));
+				ExpectJsonChar(pos, ':');
+				appendStringInfoString(buf, ": ");
+			}
+			AppendJsonValue(buf, pos);
+			SkipJsonWhitespace(pos);
+		}
+		appendStringInfoChar(buf, *pos++);
+	} else if (strncmp(pos, "true", 4) == 0) {
+		appendStringInfoString(buf, "true");
+		pos += 4;
+	} else if (strncmp(pos, "false", 5) == 0) {
+		appendStringInfoString(buf, "false");
+		pos += 5;
+	} else if (strncmp(pos, "null", 4) == 0) {
+		appendStringInfoString(buf, "NULL");
+		pos += 4;
+	} else {
+		/* A number, which has the same syntax in JSON and in DuckDB */
+		const char *start = pos;
+		while ((*pos >= '0' && *pos <= '9') || *pos == '-' || *pos == '+' || *pos == '.' || *pos == 'e' ||
+		       *pos == 'E') {
+			pos++;
+		}
+		if (pos == start) {
+			elog(ERROR, "malformed JSON in the options of a DuckDB foreign table");
+		}
+		appendBinaryStringInfo(buf, start, pos - start);
+	}
+}
+
+/*
+ * The name of a parameter is not a value, so it cannot be passed as a
+ * constant. Only plain identifiers are accepted, which covers the parameters
+ * of all DuckDB table functions, and they are quoted on top of that.
+ */
+bool
+IsValidReaderOptionName(const char *name) {
+	if (*name == '\0') {
+		return false;
+	}
+
+	for (const char *c = name; *c != '\0'; c++) {
+		bool is_letter = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || *c == '_';
+		bool is_digit = *c >= '0' && *c <= '9';
+		if (!is_letter && !(is_digit && c != name)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Appends the "options" of a foreign table as named parameters of a DuckDB table function. */
+void
+AppendReaderOptions(StringInfo buf, const char *options) {
 	if (options == nullptr) {
 		return;
 	}
 
-	if (!JB_ROOT_IS_OBJECT(options)) {
-		ereport(ERROR,
-		        (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("duckdb foreign options must be a JSON object")));
+	const char *pos = options;
+	SkipJsonWhitespace(pos);
+	if (*pos == '\0') {
+		/* An empty string is the same as no options */
+		return;
 	}
 
-	JsonbIterator *it = JsonbIteratorInit(&options->root);
-	JsonbValue v;
-	JsonbValue key = {};
-	bool expecting_value = false;
-	bool skip_nested = false;
-	while (true) {
-		int r = JsonbIteratorNext(&it, &v, skip_nested);
-		if (r == WJB_DONE) {
-			break;
+	/* Postgres reports the syntax errors */
+	DirectFunctionCall1(json_in, CStringGetDatum(options));
+
+	if (*pos != '{') {
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+		                errmsg("Option 'options' of a duckdb foreign table must be a JSON object")));
+	}
+	pos++;
+
+	SkipJsonWhitespace(pos);
+	for (bool first = true; *pos != '}'; first = false) {
+		if (!first) {
+			ExpectJsonChar(pos, ',');
 		}
 
-		if (r == WJB_BEGIN_OBJECT || r == WJB_END_OBJECT) {
-			expecting_value = false;
-			skip_nested = false;
-			continue;
-		}
-
-		if (!expecting_value && r == WJB_KEY) {
-			key = v;
-			expecting_value = true;
-			skip_nested = true;
-			continue;
-		}
-
-		if (!expecting_value || r != WJB_VALUE) {
+		char *name = TakeJsonString(pos);
+		if (!IsValidReaderOptionName(name)) {
 			ereport(ERROR,
-			        (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("invalid duckdb foreign options structure")));
+			        (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			         errmsg("Invalid name \"%s\" in option 'options' of a duckdb foreign table", name),
+			         errhint("The names are parameters of the DuckDB function that reads the table, they can only "
+			                 "contain letters, digits and underscores.")));
 		}
+		ExpectJsonChar(pos, ':');
 
-		expecting_value = false;
-		skip_nested = false;
-		char *key_str = pnstrdup(key.val.string.val, key.val.string.len);
-		appendStringInfo(buf, ", %s = ", key_str);
-
-		switch (v.type) {
-		case jbvNull:
-			appendStringInfoString(buf, "NULL");
-			break;
-		case jbvBool:
-			appendStringInfoString(buf, v.val.boolean ? "true" : "false");
-			break;
-		case jbvString: {
-			char *value = pnstrdup(v.val.string.val, v.val.string.len);
-			appendStringInfoString(buf, quote_literal_cstr(value));
-			break;
-		}
-		case jbvNumeric: {
-			Datum numeric_text = DirectFunctionCall1(numeric_out, NumericGetDatum(v.val.numeric));
-			appendStringInfoString(buf, DatumGetCString(numeric_text));
-			break;
-		}
-		case jbvBinary:
-		case jbvArray:
-		case jbvObject: {
-			JsonbValue container_value = v;
-			Jsonb *container_json = JsonbValueToJsonb(&container_value);
-			StringInfoData json_text;
-			initStringInfo(&json_text);
-			JsonbToCString(&json_text, &container_json->root, VARSIZE(container_json));
-			appendStringInfoString(buf, quote_literal_cstr(json_text.data));
-			break;
-		}
-		default:
-			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-			                errmsg("unsupported value type in duckdb foreign options for key \"%s\"", key_str),
-			                errhint("Only string, numeric, boolean, null, array and object values are supported.")));
-		}
+		appendStringInfo(buf, ", \"%s\" = ", name);
+		AppendJsonValue(buf, pos);
+		SkipJsonWhitespace(pos);
 	}
 }
 
@@ -145,12 +256,21 @@ ForeignTableReaderForFormat(const char *format) {
 	return nullptr;
 }
 
-char *
-BuildForeignTableFunctionCall(const char *reader, const char *location, void *options) {
+void
+ValidateForeignTableReaderOptions(const char *options) {
 	StringInfoData buf;
 	initStringInfo(&buf);
-	appendStringInfo(&buf, "%s(%s", reader, quote_literal_cstr(location));
-	AppendDuckdbOptions(&buf, (Jsonb *)options);
+	AppendReaderOptions(&buf, options);
+	pfree(buf.data);
+}
+
+char *
+BuildForeignTableFunctionCall(const char *reader, const char *location, const char *options) {
+	StringInfoData buf;
+	initStringInfo(&buf);
+	appendStringInfo(&buf, "%s(", reader);
+	AppendStringConstant(&buf, location);
+	AppendReaderOptions(&buf, options);
 	appendStringInfoChar(&buf, ')');
 	return buf.data;
 }
@@ -161,7 +281,7 @@ ForeignTableFunctionCall(Oid relation_oid) {
 	const char *reader = nullptr;
 	const char *location = nullptr;
 	const char *format = nullptr;
-	Jsonb *options = nullptr;
+	const char *options = nullptr;
 
 	foreach_node(DefElem, def, foreign_table->options) {
 		const char *value = defGetString(def);
@@ -172,8 +292,7 @@ ForeignTableFunctionCall(Oid relation_oid) {
 		} else if (strcmp(def->defname, "format") == 0) {
 			format = value;
 		} else if (strcmp(def->defname, "options") == 0) {
-			const char *json_value = (*value == '\0') ? "{}" : value;
-			options = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(json_value)));
+			options = value;
 		}
 	}
 

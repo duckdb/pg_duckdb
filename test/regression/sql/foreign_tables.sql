@@ -164,6 +164,35 @@ ALTER FOREIGN TABLE ft_inline OPTIONS (DROP location);
 ALTER FOREIGN TABLE ft_inline OPTIONS (SET options '[1, 2]');
 ALTER FOREIGN TABLE ft_inline OPTIONS (ADD unknown 'value');
 
+-- The names in "options" are the names of the parameters of the DuckDB
+-- function. They are not values, so only plain identifiers are accepted, to
+-- keep them from changing the query that reads the table.
+CREATE FOREIGN TABLE ft_injection (variety text)
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.parquet',
+    options  '{"binary_as_string = false) UNION ALL SELECT version() --": 1}'
+  );
+ALTER FOREIGN TABLE ft_inline OPTIONS (SET options '{"header\" = true) --": 1}');
+ALTER FOREIGN TABLE ft_inline OPTIONS (SET options '{"": 1}');
+ALTER FOREIGN TABLE ft_inline OPTIONS (SET options '"header"');
+
+-- Arrays and objects in "options" are passed as DuckDB lists and structs, and
+-- the fields of a struct keep the order in which they are written
+CREATE FOREIGN TABLE ft_nested_options ()
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.csv',
+    format   'csv',
+    options  '{"header": false, "skip": 1, "nullstr": ["", "NA"], "quote": "\"", "escape": "\\",
+               "columns": {"sepal_length": "DOUBLE", "sepal_width": "DOUBLE", "petal_length": "DOUBLE",
+                           "petal_width": "DOUBLE", "kind": "VARCHAR"}}'
+  );
+SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute
+WHERE attrelid = 'ft_nested_options'::regclass AND attnum > 0 ORDER BY attnum;
+SELECT kind, count(*), max(sepal_length) FROM ft_nested_options GROUP BY kind ORDER BY kind;
+DROP FOREIGN TABLE ft_nested_options;
+
 -- Foreign tables are read-only
 INSERT INTO ft_inline VALUES (1, 2, 3, 4, 'x');
 UPDATE ft_inline SET variety = 'x';

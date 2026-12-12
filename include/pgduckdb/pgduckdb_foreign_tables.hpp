@@ -22,11 +22,17 @@ bool IsSupportedForeignTableReader(const char *reader);
 const char *ForeignTableReaderForFormat(const char *format);
 
 /*
- * Builds the call of a DuckDB table function that reads the location, e.g.
- * read_csv('file.csv', header = true). The options are a Jsonb object or
- * nullptr.
+ * Raises an error if the "options" of a foreign table are not a JSON object
+ * with the named parameters of a DuckDB table function.
  */
-char *BuildForeignTableFunctionCall(const char *reader, const char *location, void *options);
+void ValidateForeignTableReaderOptions(const char *options);
+
+/*
+ * Builds the call of a DuckDB table function that reads the location, e.g.
+ * read_csv('file.csv', "header" = true). The options are the JSON object
+ * with the named parameters of the function, or nullptr.
+ */
+char *BuildForeignTableFunctionCall(const char *reader, const char *location, const char *options);
 
 /* Builds the DuckDB table function call that reads the given foreign table. */
 char *ForeignTableFunctionCall(Oid relation_oid);

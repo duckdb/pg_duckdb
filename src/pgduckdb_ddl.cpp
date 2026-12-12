@@ -39,7 +39,6 @@ extern "C" {
 #include "lib/stringinfo.h"
 #include "rewrite/rewriteHandler.h"
 #include "utils/ruleutils.h"
-#include "utils/jsonb.h"
 #include "utils/formatting.h"
 
 #include "pgduckdb/vendor/pg_ruleutils.h"
@@ -870,14 +869,8 @@ DuckdbHandleCreateForeignTableStmt(CreateForeignTableStmt *stmt) {
 		                errhint("Supported formats are parquet, csv, and json.")));
 	}
 
-	Jsonb *options_jsonb = nullptr;
-	if (options != nullptr) {
-		const char *json_value = (options[0] == '\0') ? "{}" : options;
-		options_jsonb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(json_value)));
-	}
-
 	if (stmt->base.tableElts == NIL) {
-		char *function_call = pgduckdb::BuildForeignTableFunctionCall(reader, location, options_jsonb);
+		char *function_call = pgduckdb::BuildForeignTableFunctionCall(reader, location, options);
 		stmt->base.tableElts = pgduckdb::InferForeignTableColumns(function_call);
 	}
 
@@ -886,9 +879,8 @@ DuckdbHandleCreateForeignTableStmt(CreateForeignTableStmt *stmt) {
 	if (format != nullptr) {
 		stmt->options = pgduckdb::AppendForeignTableOption(stmt->options, "format", format);
 	}
-	if (options_jsonb != nullptr) {
-		stmt->options = pgduckdb::AppendForeignTableOption(
-		    stmt->options, "options", JsonbToCString(NULL, &options_jsonb->root, VARSIZE(options_jsonb)));
+	if (options != nullptr) {
+		stmt->options = pgduckdb::AppendForeignTableOption(stmt->options, "options", options);
 	}
 }
 
