@@ -158,6 +158,16 @@ Sets the azure_transport_option_type for DuckDB Azure extension. Can be used to 
 
 Since any connection that uses DuckDB will have its own DuckDB instance, these settings are per-connection. When using `pg_duckdb` in many concurrent connections, it can be a good idea to set some of these more conservatively than their defaults.
 
+A query that runs in DuckDB can use three kinds of threads and processes, and each of them has its own limit:
+
+| Kind | Setting | Used for |
+| :--- | :--- | :--- |
+| DuckDB worker threads | `duckdb.threads` | Executing the query: scans, joins, aggregations, sorts. |
+| DuckDB asynchronous I/O threads | `duckdb.async_threads` | Reading and writing files in the background, e.g. reading ahead in Parquet files or writing the output of `COPY ... TO`. |
+| PostgreSQL scan workers | `duckdb.max_workers_per_postgres_scan` | Reading a Postgres table for DuckDB. These are Postgres parallel worker processes, not threads. |
+
+The DuckDB threads of both kinds live in the Postgres backend process of the connection. All of them are started when the connection uses DuckDB for the first time, and they stay until the connection is closed or `duckdb.recycle_ddb()` is called, whether or not they have work to do. The PostgreSQL scan workers are started for a single scan and stop when it ends.
+
 ### `duckdb.max_memory` / `duckdb.memory_limit`
 
 The maximum memory DuckDB can use within a single Postgres connection, comparable to Postgres's `work_mem` setting. The value is specified in megabytes. When set to 0, this will use DuckDB's default, which is 80% of RAM.
@@ -168,7 +178,27 @@ The maximum memory DuckDB can use within a single Postgres connection, comparabl
 
 ### `duckdb.threads` / `duckdb.worker_threads`
 
-The maximum number of DuckDB threads per Postgres connection. A value of `-1` uses DuckDB's default, which is the number of CPU cores on the machine.
+The maximum number of DuckDB worker threads per Postgres connection. A value of `-1` uses DuckDB's default, which is the number of CPU cores on the machine.
+
+This setting does not limit the asynchronous I/O threads, see `duckdb.async_threads`.
+
+- **Default**: `-1`
+- **Access**: Superuser-only
+
+### `duckdb.async_threads`
+
+The number of DuckDB asynchronous I/O threads per Postgres connection. DuckDB uses them for file I/O that it does in the background, in addition to the worker threads that `duckdb.threads` controls.
+
+A value of `-1` uses DuckDB's default, which is four times the number of CPU cores on the machine, with a maximum of 256. That default does not depend on `duckdb.threads`: on a machine with 16 CPU cores, a connection with `duckdb.threads = 2` still starts 64 asynchronous I/O threads. So to limit the number of threads of a connection, set both:
+
+```ini
+duckdb.threads = 4
+duckdb.async_threads = 8
+```
+
+A value of `0` disables the pool. DuckDB then does all file I/O on the threads that run the query, without reading ahead.
+
+Like `duckdb.threads`, this setting cannot be changed after DuckDB has been initialized in the connection. Set it in `postgresql.conf`, with `ALTER ROLE ... SET` or `ALTER DATABASE ... SET`, or at the start of the session. To change it later, call `duckdb.recycle_ddb()` first.
 
 - **Default**: `-1`
 - **Access**: Superuser-only

@@ -138,6 +138,7 @@ char *duckdb_postgres_role = strdup("");
 bool duckdb_force_motherduck_views = false;
 
 int duckdb_threads = -1;
+int duckdb_async_threads = -1;
 int duckdb_maximum_memory = 4096; /* 4GB in MB */
 char *duckdb_disabled_filesystems = strdup("");
 char *duckdb_allowed_directories = strdup("");
@@ -249,6 +250,9 @@ InitGUC() {
 	DefineCustomDuckDBVariable("duckdb.worker_threads",
 	                           "Maximum number of DuckDB threads per Postgres backend, alias for duckdb.threads",
 	                           &duckdb_threads, -1, 1024, PGC_SUSET);
+	DefineCustomDuckDBVariable("duckdb.async_threads",
+	                           "Maximum number of DuckDB asynchronous I/O threads per Postgres backend.",
+	                           &duckdb_async_threads, -1, 1024, PGC_SUSET);
 
 	DefineCustomDuckDBVariable("duckdb.default_collation",
 	                           "The default collation to use for DuckDB queries, e.g., 'en_us'",
