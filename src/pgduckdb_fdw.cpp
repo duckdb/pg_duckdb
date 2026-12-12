@@ -19,8 +19,11 @@ extern "C" {
 #include "nodes/makefuncs.h"
 #include "nodes/parsenodes.h"
 #include "optimizer/pathnode.h"
+#include "optimizer/planmain.h"
+#include "optimizer/restrictinfo.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/rel.h"
 
 #include "pgduckdb/vendor/pg_list.hpp"
 }
@@ -69,15 +72,84 @@ static const struct PGDuckDBFdwOption valid_foreign_table_options[] = {{"locatio
                                                                        /* Sentinel */
                                                                        {NULL, SENTINEL, InvalidOid}};
 
+/*
+ * The routines of the foreign data wrapper, for DuckDB foreign tables.
+ *
+ * A query that uses a DuckDB foreign table is always executed by DuckDB (see
+ * NeedsDuckdbExecution), so Postgres never scans these tables. It does have to
+ * plan such scans though: for INSERT INTO postgres_table SELECT ... FROM
+ * foreign_table we let Postgres plan the whole statement, and then replace
+ * the plan of the SELECT with the DuckDB scan (see DuckdbPlanNode). The
+ * routines below are what that planning needs. Postgres also initializes the
+ * foreign scans of subplans that are left behind in such a statement, so
+ * nothing is done for that, and a scan fails when it is asked for a row.
+ *
+ * Having the routines also gives the commands that we don't support the
+ * errors of Postgres for them, e.g. for TRUNCATE and ANALYZE.
+ */
+static void
+DuckdbGetForeignRelSize(PlannerInfo *, RelOptInfo *baserel, Oid) {
+	/* The plan is never executed, so any number will do */
+	baserel->rows = 1000;
+}
+
+static void
+DuckdbGetForeignPaths(PlannerInfo *root, RelOptInfo *baserel, Oid) {
+	Cost startup_cost = 0;
+	Cost total_cost = baserel->rows;
+	ForeignPath *path = create_foreignscan_path(root, baserel, NULL, /* default pathtarget */
+	                                            baserel->rows,
+#if PG_VERSION_NUM >= 180000
+	                                            0, /* no disabled nodes */
+#endif
+	                                            startup_cost, total_cost, NIL, /* no pathkeys */
+	                                            baserel->lateral_relids, NULL, /* no extra plan */
+#if PG_VERSION_NUM >= 170000
+	                                            NIL, /* no fdw_restrictinfo list */
+#endif
+	                                            NIL /* no fdw_private data */);
+	add_path(baserel, (Path *)path);
+}
+
+static ForeignScan *
+DuckdbGetForeignPlan(PlannerInfo *, RelOptInfo *baserel, Oid, ForeignPath *, List *tlist, List *scan_clauses,
+                     Plan *outer_plan) {
+	scan_clauses = extract_actual_clauses(scan_clauses, false);
+	return make_foreignscan(tlist, scan_clauses, baserel->relid, NIL, NIL, NIL, NIL, outer_plan);
+}
+
+static void
+DuckdbBeginForeignScan(ForeignScanState *, int) {
+}
+
+static TupleTableSlot *
+DuckdbIterateForeignScan(ForeignScanState *node) {
+	ereport(ERROR,
+	        (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("DuckDB foreign table \"%s\" can only be read by DuckDB",
+	                                                        RelationGetRelationName(node->ss.ss_currentRelation))));
+	return NULL;
+}
+
+static void
+DuckdbReScanForeignScan(ForeignScanState *) {
+}
+
+static void
+DuckdbEndForeignScan(ForeignScanState *) {
+}
+
 PG_FUNCTION_INFO_V1(pgduckdb_fdw_handler);
 Datum
 pgduckdb_fdw_handler(PG_FUNCTION_ARGS __attribute__((unused))) {
-	/*
-	 * PG19's PointerGetDatum() uses a "true ? (X) : NULL" trick to reject
-	 * non-pointer arguments, but that ternary can't reconcile a bare nullptr
-	 * (std::nullptr_t) with NULL (long int) in C++, so pass a typed null pointer.
-	 */
-	PG_RETURN_POINTER((void *)nullptr);
+	FdwRoutine *routine = makeNode(FdwRoutine);
+	routine->GetForeignRelSize = DuckdbGetForeignRelSize;
+	routine->GetForeignPaths = DuckdbGetForeignPaths;
+	routine->GetForeignPlan = DuckdbGetForeignPlan;
+	routine->BeginForeignScan = DuckdbBeginForeignScan;
+	routine->IterateForeignScan = DuckdbIterateForeignScan;
+	routine->ReScanForeignScan = DuckdbReScanForeignScan;
+	routine->EndForeignScan = DuckdbEndForeignScan;
+	PG_RETURN_POINTER(routine);
 }
 
 static bool

@@ -315,10 +315,23 @@ ALTER VIEW ft_inline_view OWNER TO CURRENT_USER;
 REVOKE ALL ON ft_inline, ft_inline_view, pg_varieties FROM ft_reader, ft_view_owner;
 DROP ROLE ft_reader, ft_view_owner;
 
+-- A Postgres table can be filled from a foreign table
+CREATE TABLE ft_inserted (variety text, cnt bigint);
+INSERT INTO ft_inserted SELECT variety, count(*) FROM ft_inline GROUP BY variety;
+INSERT INTO ft_inserted SELECT variety, 0 FROM pg_varieties
+WHERE variety NOT IN (SELECT variety FROM ft_inline WHERE variety <> 'Setosa');
+WITH lengths AS (SELECT variety, max("sepal.length") AS len FROM ft_inline GROUP BY variety)
+INSERT INTO ft_inserted SELECT variety, len::bigint FROM lengths WHERE variety = 'Virginica';
+SELECT * FROM ft_inserted ORDER BY variety, cnt;
+DROP TABLE ft_inserted;
+
 -- Foreign tables are read-only
 INSERT INTO ft_inline VALUES (1, 2, 3, 4, 'x');
 UPDATE ft_inline SET variety = 'x';
 DELETE FROM ft_inline;
+TRUNCATE ft_inline;
+ANALYZE ft_inline;
+IMPORT FOREIGN SCHEMA ft_schema FROM SERVER duckdb INTO public;
 
 -- Nothing was created for the foreign tables in DuckDB
 SELECT * FROM duckdb.query($$ SELECT count(*) AS duckdb_views FROM duckdb_views() WHERE NOT internal $$);
