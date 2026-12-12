@@ -50,6 +50,8 @@ CREATE FOREIGN TABLE measurements (station text, measured_at timestamp, value do
 
 The column types that you give are not checked against the file when the table is created. DuckDB evaluates a query with the types that it finds in the file, and the columns of the result are then converted to the types that Postgres derived from the foreign table, which fails for a value that cannot be converted. Declare the types that the file has, or leave the column list empty.
 
+The column names are not checked either. Every column of the foreign table has to be in the file: if one is not, for example because its name is misspelled, queries on the table fail, also the ones that don't use that column.
+
 Accessing the location works the same as for the read functions: DuckDB uses the [secrets](secrets.md) of the role that runs the query, and reading local files needs the same privileges.
 
 ## Using a foreign table
@@ -66,7 +68,7 @@ GROUP BY c.name;
 INSERT INTO sales_2025 SELECT * FROM sales WHERE sold_at >= '2025-01-01';
 ```
 
-Foreign tables are read-only.
+Foreign tables are read-only: `INSERT`, `UPDATE`, `DELETE`, `COPY ... FROM` and `TRUNCATE` on them are errors.
 
 ## Changing a foreign table
 
@@ -78,15 +80,19 @@ ALTER FOREIGN TABLE measurements OWNER TO analyst;
 ALTER FOREIGN TABLE measurements DROP COLUMN value;
 ```
 
-A changed option is used by the next query, in every session. Other changes are not supported, among them adding and renaming columns and changing their type; create the table again for those.
+A changed option is used by the next query, in every session. Other changes are not supported, among them adding and renaming columns and changing their type; create the table again for those. Dropping the table also drops the privileges that were granted on it, and needs `CASCADE` when views use the table.
 
-The DuckDB function that reads the table is stored with the table, in an option called `reader`. To change the format of a table, change both: `OPTIONS (SET format 'csv', SET reader 'read_csv')`, with `ADD` instead of `SET` for an option that the table does not have yet.
+The columns of a foreign table are set when it is created, they do not follow the file. A column that is added to the file does not show up in the table, and once the file no longer has a column of the table, queries on the table fail.
+
+The DuckDB function that reads the table is stored with the table, in an option called `reader`. To change the format of a table, change both: `OPTIONS (SET format 'csv', SET reader 'read_csv')`, with `ADD` instead of `SET` for an option that the table does not have yet. Changing only the location keeps the reader, also when the new location has another file extension.
 
 ## Privileges
 
 The privileges of a foreign table are checked like those of other tables: reading it needs `SELECT` on the table or on the columns that are used, and a table that is read through a view is checked for the owner of the view.
 
 These privileges restrict who can use the table. They do not give access to the data: DuckDB reads the location with the file access and the secrets of the role that runs the query, so a role that can read a foreign table can also read its location directly with a read function. The location is visible to every role in `pg_foreign_table`.
+
+Extensions that add their own rules to the permission checks of Postgres, such as `sepgsql`, are not asked about foreign tables.
 
 Creating a foreign table needs `USAGE` on its server. The `duckdb` server is created with the extension and its `USAGE` is granted to `PUBLIC`. To let only some roles create foreign tables, revoke that, or create more servers of the same kind:
 
@@ -97,8 +103,10 @@ GRANT USAGE ON FOREIGN SERVER lake TO analyst;
 
 ## Limitations
 
-- Only Parquet, CSV and JSON files are supported, with one `location` per table. Use a glob pattern for more than one file.
+- Only Parquet, CSV and JSON files are supported, with one `location` per table. Use a glob pattern for more than one file. Iceberg and Delta datasets can only be read with the [`iceberg_scan`](functions.md#iceberg_scan) and [`delta_scan`](functions.md#delta_scan) functions.
 - Like all DuckDB execution, queries on foreign tables do not run inside functions, unless `duckdb.unsafe_allow_execution_inside_functions` is enabled.
 - Foreign tables cannot be partitions or take part in inheritance, and their columns cannot have constraints or defaults.
 - Row locking clauses (`FOR UPDATE`, `FOR SHARE`), system columns such as `ctid`, and references to a whole row (`SELECT t FROM t`) are not supported.
+- Triggers can be created on a foreign table, but they never fire.
 - `ANALYZE` skips foreign tables.
+- Updating the extension to the version that adds foreign tables fails when the database already has a foreign server called `duckdb`. Rename that server before the update.
