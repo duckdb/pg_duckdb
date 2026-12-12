@@ -26,6 +26,7 @@ extern "C" {
 #include "parser/parse_expr.h"
 #include "parser/parse_relation.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/relcache.h"
@@ -1474,14 +1475,17 @@ pg_duckdb_get_oper_expr_make_ctx(const char *op_name, Node **arg1, Node **arg2) 
 	}
 
 	if (ctx->is_likeish_op && IsA(*arg2, FuncExpr)) {
+		/*
+		 * Postgres parses "x LIKE p ESCAPE e" into "x ~~ like_escape(p, e)",
+		 * for ILIKE too. Any other function call is a part of the pattern
+		 * itself, like in "x LIKE upper(p)", and keeps the default escape
+		 * character.
+		 */
 		auto arg2_func = (FuncExpr *)*arg2;
-		auto func_name = get_func_name(arg2_func->funcid);
-		if (!AreStringEqual(func_name, "like_escape") && !AreStringEqual(func_name, "ilike_escape")) {
-			elog(ERROR, "Unexpected function in LIKE expression: '%s'", func_name);
+		if (arg2_func->funcid == F_LIKE_ESCAPE_TEXT_TEXT || arg2_func->funcid == F_LIKE_ESCAPE_BYTEA_BYTEA) {
+			*arg2 = (Node *)linitial(arg2_func->args);
+			ctx->escape_pattern = pgduckdb_deparse_expression((Node *)lsecond(arg2_func->args), nullptr, false, false);
 		}
-
-		*arg2 = (Node *)linitial(arg2_func->args);
-		ctx->escape_pattern = pgduckdb_deparse_expression((Node *)lsecond(arg2_func->args), nullptr, false, false);
 	}
 
 	return ctx;

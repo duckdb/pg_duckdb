@@ -73,6 +73,8 @@ test: integer_division
 test: result_types
 test: string_length_cast
 test: timestamp_precision_cast
+test: floating_point_errors
+test: like_function_pattern
 test: union_functions
 test: map_functions
 test: map_functions_comprehensive
