@@ -35,6 +35,7 @@ extern "C" {
 #include "pgduckdb/utility/copy.hpp"
 #include "pgduckdb/vendor/pg_explain.hpp"
 #include "pgduckdb/vendor/pg_list.hpp"
+#include "pgduckdb/pgduckdb_foreign_tables.hpp"
 #include "pgduckdb/pgduckdb_node.hpp"
 #include "pgduckdb/pgduckdb_secret_redact.hpp"
 #include "pgduckdb/utility/cpp_wrapper.hpp"
@@ -229,6 +230,10 @@ IsAllowedStatement(Query *query, bool throw_error) {
 	if (query->commandType != CMD_SELECT) {
 		if (query->rtable != NULL) {
 			RangeTblEntry *resultRte = list_nth_node(RangeTblEntry, query->rtable, query->resultRelation - 1);
+			if (pgduckdb::pgduckdb_is_foreign_relation(resultRte->relid)) {
+				elog(elevel, "DuckDB foreign tables are read-only");
+				return false;
+			}
 			if (!pgduckdb::IsDuckdbTable(resultRte->relid) && !IsAllowedPostgresInsert(query, throw_error)) {
 				return false;
 			}

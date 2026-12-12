@@ -14,6 +14,7 @@
 #include "duckdb/common/unordered_map.hpp"
 
 #include "pgduckdb/pgduckdb_ddl.hpp"
+#include "pgduckdb/pgduckdb_foreign_tables.hpp"
 #include "pgduckdb/pgduckdb_table_am.hpp"
 #include "pgduckdb/pgduckdb_xact.hpp"
 
@@ -590,7 +591,10 @@ IsDuckdbTableAm(const TableAmRoutine *am) {
 
 bool
 IsDuckdbTable(Oid relid) {
-	return DuckdbTableAmGetName(relid) != nullptr;
+	if (DuckdbTableAmGetName(relid) != nullptr) {
+		return true;
+	}
+	return pgduckdb_is_foreign_relation(relid);
 }
 
 const char *

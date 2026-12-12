@@ -4,6 +4,7 @@
 #include "pgduckdb/pgduckdb_guc.hpp"
 #include "pgduckdb/pgduckdb_ddl.hpp"
 #include "pgduckdb/pgduckdb_hooks.hpp"
+#include "pgduckdb/pgduckdb_types.hpp"
 #include "pgduckdb/pgduckdb_planner.hpp"
 #include "pgduckdb/pg/string_utils.hpp"
 
@@ -12,11 +13,13 @@ extern "C" {
 #include "access/tableam.h"
 #include "access/relation.h"
 #include "catalog/pg_type.h"
+#include "commands/defrem.h"
 #include "commands/event_trigger.h"
 #include "commands/prepare.h"
 #include "fmgr.h"
 #include "catalog/pg_authid_d.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_foreign_server.h"
 #include "foreign/foreign.h"
 #include "funcapi.h"
 #include "nodes/print.h"
@@ -34,14 +37,18 @@ extern "C" {
 #include "commands/tablecmds.h"
 #include "executor/spi.h"
 #include "miscadmin.h"
+#include "lib/stringinfo.h"
 #include "rewrite/rewriteHandler.h"
+#include "utils/acl.h"
 #include "utils/ruleutils.h"
+#include "utils/formatting.h"
 
 #include "pgduckdb/vendor/pg_ruleutils.h"
 #include "pgduckdb/pgduckdb_ruleutils.h"
 }
 
 #include "pgduckdb/pgduckdb_guc.hpp"
+#include "pgduckdb/pgduckdb_foreign_tables.hpp"
 #include "pgduckdb/utility/cpp_wrapper.hpp"
 #include "pgduckdb/pgduckdb_duckdb.hpp"
 #include "pgduckdb/pgduckdb_background_worker.hpp"
@@ -55,6 +62,77 @@ extern "C" {
 namespace pgduckdb {
 DDLType top_level_duckdb_ddl_type = DDLType::NONE;
 bool refreshing_materialized_view = false;
+
+/*
+ * Returns the columns that DuckDB finds in the source of a foreign table, as
+ * a list of ColumnDefs. The source is given as the call of the DuckDB table
+ * function that reads it. DuckDB objects are alive in here, so errors are
+ * thrown as exceptions instead of raised with ereport.
+ */
+static List *
+InferForeignTableColumns(const char *function_call) {
+	std::string query = std::string("SELECT * FROM ") + function_call + " LIMIT 0";
+	elog(DEBUG1, "(PGDuckDB/InferForeignTableColumns) %s", query.c_str());
+
+	auto connection = pgduckdb::DuckDBManager::GetConnection();
+	auto prepared = connection->context->Prepare(query);
+	if (prepared->HasError()) {
+		prepared->GetErrorObject().Throw("Could not infer the columns of the foreign table: ");
+	}
+
+	const auto &types = prepared->GetTypes();
+	const auto &names = prepared->GetNames();
+	if (types.empty()) {
+		throw duckdb::InvalidInputException("Could not infer the columns of the foreign table");
+	}
+
+	List *columns = NIL;
+	for (duckdb::idx_t i = 0; i < types.size(); i++) {
+		const std::string &col_name = names[i].GetIdentifierName();
+		if (col_name.length() >= NAMEDATALEN) {
+			throw duckdb::InvalidInputException(
+			    "Column name \"%s\" of the foreign table is too long, the maximum is %d bytes", col_name,
+			    NAMEDATALEN - 1);
+		}
+
+		Oid postgres_type = pgduckdb::GetPostgresDuckDBType(types[i], true);
+		int32 typmod = pgduckdb::GetPostgresDuckDBTypemod(types[i]);
+		ColumnDef *column_def = makeNode(ColumnDef);
+		column_def->colname = pstrdup(col_name.c_str());
+		column_def->typeName = makeTypeNameFromOid(postgres_type, typmod);
+		column_def->is_local = true;
+		columns = lappend(columns, column_def);
+	}
+	return columns;
+}
+
+/*
+ * Takes the option with the given name out of the options of a CREATE FOREIGN
+ * TABLE statement and returns its value, or nullptr if it's not there.
+ */
+static char *
+TakeForeignTableOption(List **options, const char *name) {
+	char *value = nullptr;
+	ListCell *cell;
+	foreach (cell, *options) {
+		DefElem *def = (DefElem *)lfirst(cell);
+		if (pg_strcasecmp(def->defname, name) != 0) {
+			continue;
+		}
+
+		if (value != nullptr) {
+			ereport(ERROR, (errcode(ERRCODE_SYNTAX_ERROR), errmsg("option \"%s\" provided more than once", name)));
+		}
+		value = pstrdup(defGetString(def));
+		*options = foreach_delete_current(*options, cell);
+	}
+	return value;
+}
+
+static List *
+AppendForeignTableOption(List *options, const char *name, const char *value) {
+	return lappend(options, makeDefElem(pstrdup(name), (Node *)makeString(pstrdup(value)), -1));
+}
 
 bool
 IsMotherDuckView(Form_pg_class relation) {
@@ -408,6 +486,9 @@ DropViewPreCheck(DropStmt *stmt) {
 	}
 }
 
+static void DuckdbHandleCreateForeignTableStmt(CreateForeignTableStmt *stmt);
+static void CheckAlterForeignTableStmt(AlterTableStmt *stmt, Oid relation_oid);
+static void CheckNoForeignTableParents(List *parents);
 static void DuckdbHandleCreateForeignServerStmt(Node *parsetree);
 static void DuckdbHandleAlterForeignServerStmt(Node *parsetree);
 static void DuckdbHandleCreateUserMappingStmt(Node *parsetree);
@@ -450,6 +531,7 @@ DuckdbHandleDDLPre(PlannedStmt *pstmt, const char *query_string) {
 
 	if (IsA(parsetree, CreateStmt)) {
 		auto stmt = castNode(CreateStmt, parsetree);
+		CheckNoForeignTableParents(stmt->inhRelations);
 
 		/* Default to duckdb AM for ddb$ schemas and disallow other AMs */
 		Oid schema_oid = RangeVarGetCreationNamespace(stmt->relation);
@@ -618,6 +700,9 @@ DuckdbHandleDDLPre(PlannedStmt *pstmt, const char *query_string) {
 #endif
 			MemoryContextSwitchTo(oldcontext);
 		}
+	} else if (IsA(parsetree, CreateForeignTableStmt)) {
+		DuckdbHandleCreateForeignTableStmt(castNode(CreateForeignTableStmt, parsetree));
+		return false;
 	} else if (IsA(parsetree, RefreshMatViewStmt)) {
 		/* We need to set the top level DDL type to REFRESH_MATERIALIZED_VIEW
 		 * here, because want ignore the value of duckdb.force_execution for
@@ -648,12 +733,19 @@ DuckdbHandleDDLPre(PlannedStmt *pstmt, const char *query_string) {
 				elog(ERROR, "Changing a schema to a ddb$ schema is currently not supported");
 			}
 		} else if (stmt->renameType == OBJECT_TABLE ||
-		           (stmt->renameType == OBJECT_COLUMN && stmt->relationType == OBJECT_TABLE)) {
+		           (stmt->renameType == OBJECT_COLUMN &&
+		            (stmt->relationType == OBJECT_TABLE || stmt->relationType == OBJECT_FOREIGN_TABLE))) {
 			Oid relation_oid = RangeVarGetRelid(stmt->relation, AccessExclusiveLock, true);
 			if (relation_oid == InvalidOid) {
 				/* Let postgres deal with this. It's possible that this is fine in
 				 * case of RENAME ... IF EXISTS */
 				return false;
+			}
+
+			if (stmt->renameType == OBJECT_COLUMN && pgduckdb::pgduckdb_is_foreign_relation(relation_oid)) {
+				/* DuckDB finds a column in the file by the name that it has in the foreign table */
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				                errmsg("Renaming a column of a DuckDB foreign table is not supported")));
 			}
 			Relation rel = RelationIdGetRelation(relation_oid);
 
@@ -713,6 +805,7 @@ DuckdbHandleDDLPre(PlannedStmt *pstmt, const char *query_string) {
 			        (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("Altering a MotherDuck view is not supported")));
 		}
 		RelationClose(relation);
+		CheckAlterForeignTableStmt(stmt, relation_oid);
 	} else if (IsA(parsetree, AlterObjectSchemaStmt)) {
 		auto stmt = castNode(AlterObjectSchemaStmt, parsetree);
 		if (stmt->objectType == OBJECT_TABLE) {
@@ -740,6 +833,160 @@ DuckdbHandleDDLPre(PlannedStmt *pstmt, const char *query_string) {
 	}
 
 	return false;
+}
+
+/*
+ * A DuckDB foreign table is not read by Postgres, so it cannot be the parent
+ * of other tables: their rows would be missing from queries on it.
+ */
+static void
+CheckNoForeignTableParents(List *parents) {
+	foreach_node(RangeVar, parent, parents) {
+		Oid parent_oid = RangeVarGetRelid(parent, AccessShareLock, true);
+		if (pgduckdb::pgduckdb_is_foreign_relation(parent_oid)) {
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			                errmsg("Inheriting from a DuckDB foreign table is not supported")));
+		}
+	}
+}
+
+/*
+ * The definition of a DuckDB foreign table in Postgres is only what we use to
+ * build the query that reads it: the names of its columns and its options.
+ * Most of what ALTER TABLE can change has no meaning for such a table, or
+ * would make the table differ from the file that it reads without anybody
+ * noticing, e.g. the type of a column. So only the changes that we know to
+ * work are let through. Renaming the table and moving it to another schema
+ * work too, those are not ALTER TABLE statements for Postgres.
+ *
+ * A DuckDB foreign table also cannot be read through another table, as a
+ * partition or as an inheritance child, because Postgres would do that.
+ */
+static void
+CheckAlterForeignTableStmt(AlterTableStmt *stmt, Oid relation_oid) {
+	bool is_foreign_table = pgduckdb::pgduckdb_is_foreign_relation(relation_oid);
+	foreach_node(AlterTableCmd, cmd, stmt->cmds) {
+		if (is_foreign_table) {
+			switch (cmd->subtype) {
+			case AT_GenericOptions:
+			case AT_ChangeOwner:
+			case AT_DropColumn:
+				break;
+			default:
+				ereport(ERROR,
+				        (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				         errmsg("This ALTER TABLE command is not supported for DuckDB foreign tables"),
+				         errhint("The options, the owner, the name and the schema of the table can be changed, and "
+				                 "columns can be dropped. For other changes the table has to be created again.")));
+			}
+		} else if (cmd->subtype == AT_AttachPartition) {
+			Oid partition_oid = RangeVarGetRelid(castNode(PartitionCmd, cmd->def)->name, AccessShareLock, true);
+			if (pgduckdb::pgduckdb_is_foreign_relation(partition_oid)) {
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				                errmsg("A DuckDB foreign table cannot be a partition")));
+			}
+		} else if (cmd->subtype == AT_AddInherit) {
+			CheckNoForeignTableParents(list_make1(cmd->def));
+		}
+	}
+}
+
+/*
+ * Completes the definition of a DuckDB foreign table: its columns are taken
+ * from the source when the statement has none, and the options are stored in
+ * a normalized form that includes the DuckDB table function that reads the
+ * source.
+ */
+static void
+DuckdbHandleCreateForeignTableStmt(CreateForeignTableStmt *stmt) {
+	CheckNoForeignTableParents(stmt->base.inhRelations);
+
+	/* Postgres reports a server that does not exist */
+	ForeignServer *server = GetForeignServerByName(stmt->servername, true);
+	if (server == nullptr || server->fdwid != get_foreign_data_wrapper_oid("duckdb", true)) {
+		return;
+	}
+
+	if (!pgduckdb::IsForeignTableServer(server->serverid)) {
+		ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE),
+		                errmsg("Server \"%s\" cannot be used for foreign tables", stmt->servername),
+		                errhint("Use a server of the duckdb foreign data wrapper with type '%s', like \"duckdb\".",
+		                        FOREIGN_TABLE_SERVER_TYPE)));
+	}
+
+	if (stmt->base.inhRelations != NIL || stmt->base.partspec != NULL || stmt->base.partbound != NULL ||
+	    stmt->base.ofTypename != NULL || stmt->base.constraints != NIL) {
+		ereport(ERROR,
+		        (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+		         errmsg("DuckDB foreign tables do not support inheritance, partitions, constraints, or typed tables")));
+	}
+
+	/*
+	 * A column is a name and a type, nothing else of it is used. That's the
+	 * same as what ALTER TABLE accepts, see CheckAlterForeignTableStmt.
+	 */
+	ListCell *cell;
+	foreach (cell, stmt->base.tableElts) {
+		Node *element = (Node *)lfirst(cell);
+		if (!IsA(element, ColumnDef)) {
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			                errmsg("DuckDB foreign tables do not support LIKE clauses")));
+		}
+
+		ColumnDef *column = castNode(ColumnDef, element);
+		if (column->constraints != NIL) {
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			                errmsg("DuckDB foreign tables do not support column constraints and defaults")));
+		}
+		if (column->fdwoptions != NIL) {
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			                errmsg("The columns of a duckdb foreign table do not take options")));
+		}
+	}
+
+	/*
+	 * The reader is not meant to be set by users, but it's one of the options
+	 * that we store, so pg_dump puts it in the statements that it writes.
+	 */
+	char *location = pgduckdb::TakeForeignTableOption(&stmt->options, "location");
+	char *format = pgduckdb::TakeForeignTableOption(&stmt->options, "format");
+	char *options = pgduckdb::TakeForeignTableOption(&stmt->options, "options");
+	const char *reader = pgduckdb::TakeForeignTableOption(&stmt->options, "reader");
+
+	if (format != nullptr) {
+		format = asc_tolower(format, strlen(format));
+	}
+	reader = pgduckdb::ForeignTableReader(location, format, reader);
+
+	if (stmt->base.tableElts == NIL) {
+		/*
+		 * Postgres checks the privileges for creating the table when it
+		 * creates it, which is after we have read the location to find the
+		 * columns. Don't read anything for a role that cannot create the
+		 * table.
+		 */
+		RangeVarGetAndCheckCreationNamespace(stmt->base.relation, NoLock, NULL);
+#if PG_VERSION_NUM >= 160000
+		AclResult aclresult = object_aclcheck(ForeignServerRelationId, server->serverid, GetUserId(), ACL_USAGE);
+#else
+		AclResult aclresult = pg_foreign_server_aclcheck(server->serverid, GetUserId(), ACL_USAGE);
+#endif
+		if (aclresult != ACLCHECK_OK) {
+			aclcheck_error(aclresult, OBJECT_FOREIGN_SERVER, server->servername);
+		}
+
+		char *function_call = pgduckdb::BuildForeignTableFunctionCall(reader, location, options);
+		stmt->base.tableElts = pgduckdb::InferForeignTableColumns(function_call);
+	}
+
+	stmt->options = pgduckdb::AppendForeignTableOption(stmt->options, "location", location);
+	stmt->options = pgduckdb::AppendForeignTableOption(stmt->options, "reader", reader);
+	if (format != nullptr) {
+		stmt->options = pgduckdb::AppendForeignTableOption(stmt->options, "format", format);
+	}
+	if (options != nullptr) {
+		stmt->options = pgduckdb::AppendForeignTableOption(stmt->options, "options", options);
+	}
 }
 
 static void
