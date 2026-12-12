@@ -361,8 +361,10 @@ pgduckdb_fdw_validator(PG_FUNCTION_ARGS) {
 			 */
 		} else if (AreStringEqual(server_type, "motherduck")) {
 			ValidateMotherduckServerFdw(options_list, catalog);
-		} else if (AreStringEqual(server_type, "foreign_table")) {
-			// do nothing
+		} else if (AreStringEqual(server_type, FOREIGN_TABLE_SERVER_TYPE)) {
+			foreach_node(DefElem, def, options_list) {
+				elog(ERROR, "Unknown option: '%s' for a server of duckdb foreign tables", def->defname);
+			}
 		} else {
 			ValidateDuckDBSecret(server_type, options_list);
 		}
@@ -373,6 +375,8 @@ pgduckdb_fdw_validator(PG_FUNCTION_ARGS) {
 		pgduckdb::CurrentServerOid = InvalidOid;
 		if (AreStringEqual(server->servertype, "motherduck")) {
 			ValidateMdOptions(options_list, catalog);
+		} else if (AreStringEqual(server->servertype, FOREIGN_TABLE_SERVER_TYPE)) {
+			elog(ERROR, "A server of duckdb foreign tables cannot have user mappings");
 		} else {
 			ValidateDuckDBSecret(server->servertype, server->options, options_list);
 		}

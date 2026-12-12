@@ -825,15 +825,17 @@ DuckdbHandleDDLPre(PlannedStmt *pstmt, const char *query_string) {
  */
 static void
 DuckdbHandleCreateForeignTableStmt(CreateForeignTableStmt *stmt) {
-	if (stmt->servername == nullptr || pg_strcasecmp(stmt->servername, pgduckdb::ForeignTableServerName()) != 0) {
+	/* Postgres reports a server that does not exist */
+	ForeignServer *server = GetForeignServerByName(stmt->servername, true);
+	if (server == nullptr || server->fdwid != get_foreign_data_wrapper_oid("duckdb", true)) {
 		return;
 	}
 
-	ForeignServer *server = GetForeignServerByName(stmt->servername, false);
-	ForeignDataWrapper *fdw = GetForeignDataWrapper(server->fdwid);
-	if (strcmp(fdw->fdwname, "duckdb") != 0) {
-		ereport(ERROR, (errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
-		                errmsg("server \"%s\" must use the duckdb foreign data wrapper", stmt->servername)));
+	if (!pgduckdb::IsForeignTableServer(server->serverid)) {
+		ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE),
+		                errmsg("Server \"%s\" cannot be used for foreign tables", stmt->servername),
+		                errhint("Use a server of the duckdb foreign data wrapper with type '%s', like \"duckdb\".",
+		                        FOREIGN_TABLE_SERVER_TYPE)));
 	}
 
 	if (stmt->base.inhRelations != NIL || stmt->base.partspec != NULL || stmt->base.partbound != NULL ||

@@ -4,12 +4,17 @@
 
 namespace pgduckdb {
 
-// The name of the foreign server that we use for DuckDB foreign tables.
-#define DUCKDB_FOREIGN_SERVER_NAME "duckdb"
+/*
+ * DuckDB foreign tables belong to a server of the duckdb foreign data wrapper
+ * that has this type. The extension creates one that is called "duckdb", and
+ * users can create more of them, e.g. to grant their USAGE to different roles.
+ */
+#define FOREIGN_TABLE_SERVER_TYPE "foreign_table"
 
-const char *ForeignTableServerName();
+/* Returns true if DuckDB foreign tables can be created on the foreign server. */
+bool IsForeignTableServer(Oid server_oid);
 
-/* Returns true if the relation is a foreign table of the "duckdb" foreign server. */
+/* Returns true if the relation is a DuckDB foreign table. */
 bool pgduckdb_is_foreign_relation(Oid relation_oid);
 
 /*

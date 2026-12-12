@@ -272,9 +272,11 @@ AppendReaderOptions(StringInfo buf, const char *options) {
 
 namespace pgduckdb {
 
-const char *
-ForeignTableServerName() {
-	return DUCKDB_FOREIGN_SERVER_NAME;
+bool
+IsForeignTableServer(Oid server_oid) {
+	ForeignServer *server = GetForeignServer(server_oid);
+	return server->fdwid == get_foreign_data_wrapper_oid("duckdb", true) && server->servertype != nullptr &&
+	       strcmp(server->servertype, FOREIGN_TABLE_SERVER_TYPE) == 0;
 }
 
 bool
@@ -283,9 +285,7 @@ pgduckdb_is_foreign_relation(Oid relation_oid) {
 		return false;
 	}
 
-	ForeignTable *foreign_table = GetForeignTable(relation_oid);
-	ForeignServer *server = GetForeignServer(foreign_table->serverid);
-	return strcmp(server->servername, DUCKDB_FOREIGN_SERVER_NAME) == 0;
+	return IsForeignTableServer(GetForeignTable(relation_oid)->serverid);
 }
 
 const char *

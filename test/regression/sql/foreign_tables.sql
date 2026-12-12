@@ -232,6 +232,24 @@ CREATE FOREIGN TABLE ft_dumped () SERVER duckdb OPTIONS (location '../../data/ir
 CREATE FOREIGN TABLE ft_dumped () SERVER duckdb OPTIONS (location '../../data/iris.csv', reader 'read_csv', reader 'read_csv');
 CREATE FOREIGN TABLE ft_dumped () SERVER duckdb OPTIONS (format 'csv');
 
+-- A DuckDB foreign table is recognized by the type of its server, so the
+-- server can have any name
+ALTER SERVER duckdb RENAME TO duckdb_renamed;
+SELECT count(*) FROM ft_inline;
+ALTER SERVER duckdb_renamed RENAME TO duckdb;
+CREATE SERVER ft_server TYPE 'foreign_table' FOREIGN DATA WRAPPER duckdb;
+CREATE FOREIGN TABLE ft_other_server () SERVER ft_server OPTIONS (location '../../data/iris.parquet');
+SELECT count(*) FROM ft_other_server;
+ALTER SERVER ft_server OPTIONS (ADD region 'us-east-1');
+CREATE USER MAPPING FOR CURRENT_USER SERVER ft_server;
+DROP SERVER ft_server CASCADE;
+CREATE SERVER ft_server TYPE 'foreign_table' FOREIGN DATA WRAPPER duckdb OPTIONS (region 'us-east-1');
+-- The servers that hold the secrets of DuckDB are not for foreign tables
+CREATE SERVER ft_secret_server TYPE 'r2' FOREIGN DATA WRAPPER duckdb;
+CREATE FOREIGN TABLE ft_other_server () SERVER ft_secret_server OPTIONS (location '../../data/iris.parquet');
+DROP SERVER ft_secret_server;
+CREATE FOREIGN TABLE ft_other_server () SERVER ft_no_server OPTIONS (location '../../data/iris.parquet');
+
 -- Foreign tables are read-only
 INSERT INTO ft_inline VALUES (1, 2, 3, 4, 'x');
 UPDATE ft_inline SET variety = 'x';
