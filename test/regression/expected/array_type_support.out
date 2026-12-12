@@ -390,11 +390,11 @@ INSERT INTO regclass_array_1d VALUES
     ('{pg_type, NULL, pg_index}'),
     ('{}');
 SELECT * FROM regclass_array_1d;
-        a         
-------------------
- {1259,1249}
+            a            
+-------------------------
+ {pg_class,pg_attribute}
  
- {1247,NULL,2610}
+ {pg_type,NULL,pg_index}
  {}
 (4 rows)
 
@@ -645,13 +645,13 @@ INSERT INTO regclass_array_2d VALUES
     ('{}'),
     ('{{"pg_database","pg_tablespace"},{NULL,"pg_auth_members"}}');
 SELECT * FROM regclass_array_2d;
-                  a                  
--------------------------------------
- {{1259,1249},{1247,2610}}
- {{1255,2617,2600},{2601,2602,2603}}
+                               a                                
+----------------------------------------------------------------
+ {{pg_class,pg_attribute},{pg_type,pg_index}}
+ {{pg_proc,pg_operator,pg_aggregate},{pg_am,pg_amop,pg_amproc}}
  
  {}
- {{1262,1213},{NULL,1261}}
+ {{pg_database,pg_tablespace},{NULL,pg_auth_members}}
 (5 rows)
 
 -- Complex DuckDB array types testing

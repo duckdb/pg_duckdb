@@ -48,7 +48,7 @@ CREATE FOREIGN TABLE measurements (station text, measured_at timestamp, value do
   OPTIONS (location 's3://your-bucket/measurements/*.csv', options '{"header": true}');
 ```
 
-The column types that you give are not checked against the file and values are not converted to them: a query returns the types that DuckDB finds in the file. Declare the types that the file has, or leave the column list empty.
+The column types that you give are not checked against the file when the table is created. DuckDB evaluates a query with the types that it finds in the file, and the columns of the result are then converted to the types that Postgres derived from the foreign table, which fails for a value that cannot be converted. Declare the types that the file has, or leave the column list empty.
 
 Accessing the location works the same as for the read functions: DuckDB uses the [secrets](secrets.md) of the role that runs the query, and reading local files needs the same privileges.
 

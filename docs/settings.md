@@ -2,6 +2,21 @@
 
 `pg_duckdb` settings are configured in the `postgresql.conf` file. Many of these settings are used to configure specific [DuckDB settings](https://duckdb.org/docs/configuration/overview.html). If there's a setting from DuckDB that you'd like to see added, please open an issue or pull request.
 
+The `duckdb.` prefix is reserved for `pg_duckdb`. On PostgreSQL 15 and newer, a setting with this prefix that `pg_duckdb` does not define, e.g. a misspelled one or one that was removed in an earlier release, is rejected instead of being silently accepted and ignored:
+
+```sql
+SET duckdb.force_exection = true;
+-- ERROR:  invalid configuration parameter name "duckdb.force_exection"
+-- DETAIL:  "duckdb" is a reserved prefix.
+```
+
+Before upgrading from a `pg_duckdb` version that accepted such settings, check where they may be left over:
+
+- In `postgresql.conf` (or set with `ALTER SYSTEM`) they do not prevent the server from starting: they are dropped with a warning in the server log, and reported again as an error on every configuration reload, while other changes are still applied.
+- Connections that pass them in the startup options, e.g. `options='-c duckdb.<name>=<value>'`, are rejected.
+
+On PostgreSQL 14 such settings are still accepted and have no effect. Only those in `postgresql.conf` are reported, with a warning in the server log when the server starts.
+
 ## General
 
 ### `duckdb.force_execution`
@@ -197,7 +212,7 @@ Sets the directory where DuckDB writes temporary files. By default, DuckDB uses 
 - **Default**: `"DataDir/pg_duckdb/temp"`
 - **Access**: Superuser-only
 
-### `duckdb.max_temp_directory_size` / `duckdb.max_temporary_directory_size`
+### `duckdb.max_temp_directory_size`
 
 The maximum amount of data that can be stored in DuckDB's temporary directory. This setting helps prevent runaway queries from consuming all available disk space. When set to an empty string, no limit is enforced.
 

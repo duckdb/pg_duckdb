@@ -8,6 +8,7 @@
 #include "pgduckdb/pgduckdb_planner.hpp"
 #include "pgduckdb/pgduckdb_table_am.hpp"
 #include "pgduckdb/pgduckdb_hooks.hpp"
+#include "pgduckdb/pgduckdb_metadata_cache.hpp"
 
 extern "C" {
 #include "postgres.h"
@@ -25,6 +26,7 @@ extern "C" {
 #include "optimizer/planner.h"
 #include "optimizer/planmain.h"
 #include "parser/parse_coerce.h"
+#include "parser/parse_collate.h"
 #include "rewrite/rewriteHandler.h"
 #include "rewrite/rewriteManip.h"
 #include "tcop/pquery.h"
@@ -434,6 +436,124 @@ IsMissingCatalogTableFunctionError(Query *query, duckdb::ErrorData &error) {
 	return CallsCatalogTableFunction((Node *)query, (void *)name->second.c_str());
 }
 
+/*
+ * Returns true if the type is one of the types of pg_duckdb that represent a
+ * DuckDB type without a Postgres equivalent, e.g. duckdb.row or
+ * duckdb.unresolved_type. All of them are in the duckdb schema.
+ */
+static bool
+IsDuckdbOnlyType(Oid type_oid) {
+	HeapTuple tuple = SearchSysCache1(TYPEOID, ObjectIdGetDatum(type_oid));
+	if (!HeapTupleIsValid(tuple)) {
+		return false;
+	}
+
+	Oid type_namespace = ((Form_pg_type)GETSTRUCT(tuple))->typnamespace;
+	ReleaseSysCache(tuple);
+	return type_namespace == pgduckdb::SchemaOid();
+}
+
+/*
+ * CoerceTargetListToQueryTypes - Gives the result columns the types of the query
+ *
+ * The DuckDB scan produces the types that DuckDB derived for the result
+ * columns, and those are not always the ones that Postgres derived for the
+ * same query: e.g. length(text) is a BIGINT in DuckDB and an integer in
+ * Postgres, sum(integer) is a HUGEINT (numeric) instead of a bigint, and a
+ * DuckDB VARCHAR is always text, also for a varchar(10) or a char(5) column.
+ * Postgres already told the client the types of the result columns when it
+ * described the statement, and it checks them when it executes a prepared
+ * statement, so the plan has to produce exactly those. We get there by adding
+ * a cast to the target list of the plan, for each column of which the type,
+ * the type modifier or the collation differs.
+ *
+ * The casts are explicit ones, because the value has to be whatever a cast to
+ * the result type gives: for varchar(3) that is a truncated string, an
+ * assignment cast would throw an error for a longer one.
+ */
+static void
+CoerceTargetListToQueryTypes(Query *query, List *duckdb_targetlist) {
+	List *query_targetlist = NIL;
+	foreach_node(TargetEntry, query_target_entry, query->targetList) {
+		if (!query_target_entry->resjunk) {
+			query_targetlist = lappend(query_targetlist, query_target_entry);
+		}
+	}
+
+	/*
+	 * DuckDB expands a duckdb.row to all the columns of the row, so then the
+	 * result columns of DuckDB don't line up with the ones of Postgres.
+	 */
+	if (list_length(query_targetlist) != list_length(duckdb_targetlist)) {
+		return;
+	}
+
+	ListCell *query_cell;
+	ListCell *duckdb_cell;
+	forboth(query_cell, query_targetlist, duckdb_cell, duckdb_targetlist) {
+		Node *query_expr = (Node *)lfirst_node(TargetEntry, query_cell)->expr;
+		TargetEntry *target_entry = lfirst_node(TargetEntry, duckdb_cell);
+
+		Oid target_type = exprType(query_expr);
+		int32 target_typmod = exprTypmod(query_expr);
+		Oid target_collation = exprCollation(query_expr);
+
+		/*
+		 * For these Postgres doesn't know the actual type of the column, only
+		 * DuckDB does.
+		 */
+		if (IsDuckdbOnlyType(target_type) || get_typtype(target_type) == TYPTYPE_PSEUDO) {
+			continue;
+		}
+
+		Oid source_type = exprType((Node *)target_entry->expr);
+		int32 source_typmod = exprTypmod((Node *)target_entry->expr);
+
+		/*
+		 * pg_typeof() returns the name of the DuckDB type as text, and that
+		 * is not necessarily the name of a Postgres type (e.g. HUGEINT).
+		 */
+		if (target_type == REGTYPEOID && TypeCategory(source_type) == TYPCATEGORY_STRING) {
+			continue;
+		}
+
+		if (source_type != target_type || source_typmod != target_typmod) {
+			Node *coerced_expr;
+			if (target_type == NUMERICOID && target_typmod == -1 &&
+			    (source_type == FLOAT8OID || source_type == FLOAT4OID)) {
+				/*
+				 * The cast from a floating point number to numeric only keeps
+				 * 15 significant digits (6 for a float4), which is less than
+				 * such a number has. Its text representation has all of them,
+				 * so we convert it to a numeric through that instead.
+				 */
+				CoerceViaIO *io_coercion = makeNode(CoerceViaIO);
+				io_coercion->arg = target_entry->expr;
+				io_coercion->resulttype = target_type;
+				io_coercion->resultcollid = InvalidOid;
+				io_coercion->coerceformat = COERCE_IMPLICIT_CAST;
+				io_coercion->location = -1;
+				coerced_expr = (Node *)io_coercion;
+			} else {
+				coerced_expr = coerce_to_target_type(NULL, (Node *)target_entry->expr, source_type, target_type,
+				                                     target_typmod, COERCION_EXPLICIT, COERCE_IMPLICIT_CAST, -1);
+			}
+
+			/* There is no such cast, so the column keeps the type of DuckDB */
+			if (coerced_expr == NULL) {
+				continue;
+			}
+
+			assign_expr_collations(NULL, coerced_expr);
+			target_entry->expr = (Expr *)coerced_expr;
+		}
+
+		if (exprCollation((Node *)target_entry->expr) != target_collation) {
+			exprSetCollation((Node *)target_entry->expr, target_collation);
+		}
+	}
+}
+
 static Plan *
 CreatePlan(Query *query, bool throw_error) {
 	int elevel = throw_error ? ERROR : WARNING;
@@ -523,6 +643,8 @@ CreatePlan(Query *query, bool throw_error) {
 		    ReconstructTargetListForInsert(pg_tupdesc, query, duckdb_node->scan.plan.targetlist);
 
 		RelationClose(rel);
+	} else if (query->commandType == CMD_SELECT) {
+		CoerceTargetListToQueryTypes(query, duckdb_node->scan.plan.targetlist);
 	}
 
 	duckdb_node->custom_private = list_make1(query);

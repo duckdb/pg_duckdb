@@ -16,6 +16,7 @@ extern "C" {
 #include "catalog/pg_collation.h"
 #include "commands/dbcommands.h"
 #include "commands/tablecmds.h"
+#include "datatype/timestamp.h"
 #include "executor/executor.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
@@ -101,6 +102,126 @@ pgduckdb_is_fake_type(Oid type_oid) {
 	}
 
 	return false;
+}
+
+/*
+ * Returns true if the function expression of a cast, that applies the given
+ * type modifier, is a length coercion that DuckDB does not do like Postgres
+ * does, and that we therefore deparse as a different expression than only the
+ * cast. See pgduckdb_apply_length_coercion for those expressions.
+ */
+static bool
+IsRewrittenLengthCoercion(FuncExpr *expr, int32 typmod) {
+	switch (expr->funcresulttype) {
+	case VARCHAROID:
+	case BPCHAROID:
+		/*
+		 * Only explicit casts truncate. An assignment cast throws an error
+		 * when the string is too long, which we cannot express, so those are
+		 * left alone.
+		 */
+		return expr->funcformat == COERCE_EXPLICIT_CAST && typmod >= (int32)VARHDRSZ;
+	case TIMESTAMPOID:
+	case TIMESTAMPTZOID:
+		return typmod >= 0 && typmod <= MAX_TIMESTAMP_PRECISION;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Returns the type modifier to deparse the cast with, for the function
+ * expression of a cast that applies the given type modifier. That is no type
+ * modifier at all for a length coercion that pgduckdb_apply_length_coercion
+ * deparses as a different expression.
+ */
+int32
+pgduckdb_length_coercion_cast_typmod(FuncExpr *expr, int32 typmod) {
+	return IsRewrittenLengthCoercion(expr, typmod) ? -1 : typmod;
+}
+
+/*
+ * DuckDB does not apply the type modifier of some types like Postgres does:
+ *
+ * - It accepts a cast to varchar(n) or char(n), but it ignores the length: its
+ *   VARCHAR is always unlimited. In Postgres an explicit cast to such a type
+ *   truncates the string to n characters.
+ * - It casts a timestamp(p) to a type that stores seconds (p = 0),
+ *   milliseconds (p = 1 to 3) or microseconds (p = 4 to 6), so the fraction
+ *   is only rounded to 0, 3 or 6 digits, and it does not accept a precision
+ *   for timestamptz at all. Postgres rounds the fraction to p digits.
+ *
+ * So instead of only the cast we generate an expression that does the same in
+ * DuckDB as the cast does in Postgres:
+ *
+ * s::varchar(2)     ->  left((s)::character varying, 2)
+ * s::char(2)        ->  rtrim(left((s)::bpchar, 2), ' ')
+ * t::timestamp(2)   ->  (CASE WHEN isfinite(T)
+ *                             THEN make_timestamp(round(epoch_us(T) - E, -4) + E)
+ *                             ELSE T END)
+ *                       where T is (t)::timestamp without time zone
+ *                       and E is 946684800000000
+ * t::timestamptz(2) ->  the same with make_timestamptz
+ *
+ * Like Postgres, left() counts characters and not bytes. A char(n) is not
+ * padded but stripped of its trailing spaces, because that is what such a
+ * value looks like in DuckDB: we also strip the padding when DuckDB reads a
+ * char(n) column from a Postgres table, and Postgres ignores trailing spaces
+ * of a char(n) anyway. A result column of such a type is padded again when it
+ * gets back to Postgres.
+ *
+ * Postgres rounds a timestamp half away from zero, where zero is its epoch
+ * 2000-01-01 (see AdjustTimestampForTypmod), which matters for a timestamp
+ * before that date that is exactly halfway. So we subtract that epoch (E, in
+ * microseconds since 1970) from the microseconds since 1970, and round()
+ * with a negative number of digits does the same with that integer. Infinite
+ * timestamps don't have an epoch, and stay as they are.
+ *
+ * This is called with the function expression of a cast and the type modifier
+ * that it applies, right after the cast itself was deparsed with the type
+ * modifier that pgduckdb_length_coercion_cast_typmod returned. cast_start is
+ * the position in the buffer where the deparsed cast starts. We replace it
+ * with the expression, in which the deparsed cast can be needed several times.
+ */
+void
+pgduckdb_apply_length_coercion(StringInfo buf, int cast_start, FuncExpr *expr, int32 typmod) {
+	if (!IsRewrittenLengthCoercion(expr, typmod)) {
+		return;
+	}
+
+	char *cast = pstrdup(buf->data + cast_start);
+	buf->len = cast_start;
+	buf->data[buf->len] = '\0';
+
+	switch (expr->funcresulttype) {
+	case VARCHAROID:
+		appendStringInfo(buf, "left(%s, %d)", cast, typmod - (int32)VARHDRSZ);
+		break;
+	case BPCHAROID:
+		appendStringInfo(buf, "rtrim(left(%s, %d), ' ')", cast, typmod - (int32)VARHDRSZ);
+		break;
+	case TIMESTAMPOID:
+	case TIMESTAMPTZOID: {
+		/* Microseconds are all that a timestamp has, so nothing to round */
+		if (typmod == MAX_TIMESTAMP_PRECISION) {
+			appendStringInfoString(buf, cast);
+			break;
+		}
+
+		const char *make_timestamp = expr->funcresulttype == TIMESTAMPOID ? "make_timestamp" : "make_timestamptz";
+		int64 postgres_epoch = (int64)(POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * USECS_PER_DAY;
+		appendStringInfo(buf,
+		                 "(CASE WHEN isfinite(%s) THEN %s(round(epoch_us(%s) - " INT64_FORMAT ", %d) + " INT64_FORMAT
+		                 ") ELSE %s END)",
+		                 cast, make_timestamp, cast, postgres_epoch, typmod - MAX_TIMESTAMP_PRECISION, postgres_epoch,
+		                 cast);
+		break;
+	}
+	default:
+		break;
+	}
+
+	pfree(cast);
 }
 
 static bool
@@ -1417,8 +1538,13 @@ struct PGDuckDBGetOperExprContext {
 	bool is_negated;
 };
 
+static bool
+IsIntegerType(Oid type_oid) {
+	return type_oid == INT2OID || type_oid == INT4OID || type_oid == INT8OID;
+}
+
 void *
-pg_duckdb_get_oper_expr_make_ctx(const char *op_name, Node **, Node **arg2) {
+pg_duckdb_get_oper_expr_make_ctx(const char *op_name, Node **arg1, Node **arg2) {
 	auto ctx = (PGDuckDBGetOperExprContext *)palloc0(sizeof(PGDuckDBGetOperExprContext));
 	ctx->pg_op_name = op_name;
 	ctx->is_likeish_op = false;
@@ -1441,6 +1567,13 @@ pg_duckdb_get_oper_expr_make_ctx(const char *op_name, Node **, Node **arg2) {
 		ctx->duckdb_op_name = "ILIKE";
 		ctx->is_likeish_op = true;
 		ctx->is_negated = true;
+	} else if (AreStringEqual(op_name, "/") && IsIntegerType(exprType(*arg1)) && IsIntegerType(exprType(*arg2))) {
+		/*
+		 * Postgres divides two integers with an integer division that
+		 * truncates towards zero. The / operator of DuckDB always does a
+		 * floating point division, its integer division operator is //.
+		 */
+		ctx->duckdb_op_name = "//";
 	}
 
 	if (ctx->is_likeish_op && IsA(*arg2, FuncExpr)) {

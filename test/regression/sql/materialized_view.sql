@@ -135,7 +135,8 @@ REFRESH MATERIALIZED VIEW mv_numeric_pg;
 SELECT count(*), count(amount), count(fees), count(currency), round(sum(amount)::numeric, 2), round(sum(fees)::numeric, 2) FROM mv_numeric_pg;
 ANALYZE mv_numeric_pg;
 
--- Same for CREATE TABLE AS
+-- CREATE TABLE AS does plan the query, so its columns get the types that
+-- Postgres derived for it, and the DOUBLE values are converted to those.
 CREATE TABLE ctas_numeric AS
 SELECT DISTINCT ON (grp) grp, id, amount, fees, currency FROM t_numeric ORDER BY grp, id DESC;
 SELECT attname, atttypid::regtype FROM pg_attribute

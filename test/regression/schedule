@@ -21,6 +21,7 @@ test: extensions
 test: create_extension_in_xact
 test: foreign_data_wrapper
 test: function
+test: guc_reserved_prefix
 test: gucs
 test: hugeint_conversion
 test: issue_410
@@ -42,6 +43,7 @@ test: issue_1102
 test: issue_1157
 test: json_exists_duckdb
 test: json_functions_duckdb
+test: pg_dump_cast_names
 test: materialized_view
 test: non_superuser
 test: postgres_insert_select
@@ -67,6 +69,10 @@ test: transaction_isolation
 test: transactions
 test: type_support
 test: numeric_constants
+test: integer_division
+test: result_types
+test: string_length_cast
+test: timestamp_precision_cast
 test: union_functions
 test: map_functions
 test: map_functions_comprehensive

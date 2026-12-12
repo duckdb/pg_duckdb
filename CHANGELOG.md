@@ -188,7 +188,7 @@
 - Add support for `EXPLAIN (FORMAT JSON)` for DuckDB queries. ([#654])
 - Add support for single dimension `ARRAY` types from DuckDB, before only `LIST` was supported. ([#655])
 - Add support for `TABLESAMPLE`. ([#559])
-- Add `duckdb.extension_directory`, `duckdb.temporary_directory` and `duckdb.max_temporary_directory_size` settings. ([#704])
+- Add `duckdb.extension_directory`, `duckdb.temporary_directory` and `duckdb.max_temp_directory_size` settings. ([#704])
 - Add source locations to error messages. ([#758])
 - Add basic collation support by allowing users to configure `duckdb.default_collation`. ([#814])
 - Add support for converting Postgres table values in parallel. This can speed up large scans a lot. ([#762])
