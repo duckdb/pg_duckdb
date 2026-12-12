@@ -356,6 +356,21 @@ INSERT INTO ft_inserted SELECT variety, len::bigint FROM lengths WHERE variety =
 SELECT * FROM ft_inserted ORDER BY variety, cnt;
 DROP TABLE ft_inserted;
 
+-- COPY of a foreign table copies the result of a query on it, to the client
+-- with Postgres and to a file with DuckDB
+CREATE FOREIGN TABLE ft_copied () SERVER duckdb OPTIONS (location '../../data/uppercase.parquet');
+COPY ft_copied TO STDOUT;
+COPY ft_copied (lower, "UPPER") TO STDOUT (FORMAT csv, HEADER);
+\set pwd `pwd`
+\set ft_copied_path '\'' :pwd '/tmp_check/ft_copied.parquet'  '\''
+COPY ft_copied (lower, "UPPER") TO :ft_copied_path;
+SELECT * FROM read_parquet(:ft_copied_path);
+
+-- The rows of a foreign table cannot be locked
+SELECT * FROM ft_copied FOR UPDATE;
+SELECT * FROM pg_varieties WHERE code IN (SELECT lower FROM ft_copied FOR SHARE);
+DROP FOREIGN TABLE ft_copied;
+
 -- Foreign tables are read-only
 INSERT INTO ft_inline VALUES (1, 2, 3, 4, 'x');
 UPDATE ft_inline SET variety = 'x';

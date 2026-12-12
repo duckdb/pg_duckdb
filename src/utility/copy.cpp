@@ -4,6 +4,7 @@
 
 #include "pgduckdb/pgduckdb_guc.hpp"
 #include "pgduckdb/pgduckdb_metadata_cache.hpp"
+#include "pgduckdb/pgduckdb_foreign_tables.hpp"
 #include "pgduckdb/pgduckdb_hooks.hpp"
 
 extern "C" {
@@ -386,9 +387,49 @@ NeedsDuckdbExecution(CopyStmt *stmt) {
 	return false;
 }
 
+/*
+ * Neither Postgres nor DuckDB can copy from a DuckDB foreign table: Postgres
+ * does not read foreign tables in COPY, and for DuckDB the table does not
+ * exist. Both can copy the result of a query though, so
+ *
+ *   COPY foreign_table (a, b) TO ...
+ *
+ * is changed into
+ *
+ *   COPY (SELECT a, b FROM foreign_table) TO ...
+ */
+static void
+CopyForeignTableAsQuery(CopyStmt *copy_stmt) {
+	if (copy_stmt->relation == nullptr || copy_stmt->is_from) {
+		return;
+	}
+
+	Oid relid = RangeVarGetRelid(copy_stmt->relation, AccessShareLock, true);
+	if (!pgduckdb::pgduckdb_is_foreign_relation(relid)) {
+		return;
+	}
+
+	StringInfoData select_query;
+	initStringInfo(&select_query);
+	appendStringInfoString(&select_query, "SELECT ");
+	if (copy_stmt->attlist == NIL) {
+		appendStringInfoChar(&select_query, '*');
+	} else {
+		appendStringInfoString(&select_query, CommaSeparatedQuotedList(copy_stmt->attlist));
+	}
+	appendStringInfo(&select_query, " FROM %s",
+	                 quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid)));
+
+	RawStmt *raw_stmt = linitial_node(RawStmt, raw_parser(select_query.data, RAW_PARSE_DEFAULT));
+	copy_stmt->query = raw_stmt->stmt;
+	copy_stmt->relation = nullptr;
+	copy_stmt->attlist = NIL;
+}
+
 const char *
 MakeDuckdbCopyQuery(PlannedStmt *pstmt, const char *query_string, struct QueryEnvironment *query_env) {
 	CopyStmt *copy_stmt = (CopyStmt *)pstmt->utilityStmt;
+	CopyForeignTableAsQuery(copy_stmt);
 	bool needs_duckdb_execution = NeedsDuckdbExecution(copy_stmt);
 
 	if (needs_duckdb_execution) {

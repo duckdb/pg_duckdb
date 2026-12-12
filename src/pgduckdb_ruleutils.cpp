@@ -691,6 +691,9 @@ CheckForeignTablePrivileges(Query *query, RangeTblEntry *rte) {
  *
  * The privileges of the tables are checked.
  *
+ * Locking the rows of a foreign table is refused. DuckDB has no FOR UPDATE
+ * and FOR SHARE clauses, so the query would fail there with a syntax error.
+ *
  * A foreign table is deparsed as a subquery, which needs an alias, and columns
  * that are qualified with the name of the table can only be resolved if that
  * alias is the name of the table. Postgres only prints an alias for a table if
@@ -709,6 +712,14 @@ PrepareForeignTables(Node *node, void *context) {
 
 	if (IsA(node, Query)) {
 		Query *query = (Query *)node;
+		foreach_node(RowMarkClause, row_mark, query->rowMarks) {
+			RangeTblEntry *rte = rt_fetch(row_mark->rti, query->rtable);
+			if (rte->rtekind == RTE_RELATION && pgduckdb::pgduckdb_is_foreign_relation(rte->relid)) {
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				                errmsg("cannot lock rows in DuckDB foreign table \"%s\"", get_rel_name(rte->relid))));
+			}
+		}
+
 		foreach_node(RangeTblEntry, rte, query->rtable) {
 			if (rte->rtekind != RTE_RELATION || !pgduckdb::pgduckdb_is_foreign_relation(rte->relid)) {
 				continue;
