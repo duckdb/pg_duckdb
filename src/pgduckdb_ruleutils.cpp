@@ -16,6 +16,7 @@ extern "C" {
 #include "catalog/pg_collation.h"
 #include "commands/dbcommands.h"
 #include "commands/tablecmds.h"
+#include "executor/executor.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
@@ -25,6 +26,7 @@ extern "C" {
 #include "parser/parse_collate.h"
 #include "parser/parse_expr.h"
 #include "parser/parse_relation.h"
+#include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
@@ -656,15 +658,47 @@ pgduckdb_relation_name(Oid relation_oid) {
 }
 
 /*
- * A DuckDB foreign table is deparsed as a call of a DuckDB table function (see
- * pgduckdb_relation_name), so columns that are qualified with the name of the
- * table can only be resolved if that call has the name of the table as its
- * alias. Postgres only prints an alias for a table if the RTE has one, so we
- * give every RTE of a DuckDB foreign table that lacks an alias one that matches
- * its name. For Postgres that's the same query.
+ * Postgres checks the privileges of the tables of a query when it starts to
+ * execute the plan. The plan of a DuckDB query does not have the tables of the
+ * query in it, so that check never sees them. For a Postgres table that's fine,
+ * because DuckDB reads it with a Postgres query of its own, which is checked.
+ * A DuckDB foreign table is read by DuckDB alone, so we check it here, the same
+ * way as Postgres does: with the privileges and the user that the parser and
+ * the rewriter recorded for the range table entry, which is the owner of the
+ * view for a table that is read through a view.
+ */
+static void
+CheckForeignTablePrivileges(Query *query, RangeTblEntry *rte) {
+#if PG_VERSION_NUM >= 160000
+	if (rte->perminfoindex == 0) {
+		return;
+	}
+	bool allowed = ExecCheckOneRelPerms(getRTEPermissionInfo(query->rteperminfos, rte));
+#else
+	(void)query;
+	bool allowed = ExecCheckRTEPerms(rte);
+#endif
+	if (!allowed) {
+		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_FOREIGN_TABLE, get_rel_name(rte->relid));
+	}
+}
+
+/*
+ * Prepares the DuckDB foreign tables of a query for being deparsed, see
+ * pgduckdb_relation_name for how that is done. This is called for every query
+ * that is sent to DuckDB, before planning and again when the execution starts.
+ *
+ * The privileges of the tables are checked.
+ *
+ * A foreign table is deparsed as a call of a DuckDB table function, so columns
+ * that are qualified with the name of the table can only be resolved if that
+ * call has the name of the table as its alias. Postgres only prints an alias
+ * for a table if the RTE has one, so we give every RTE of a DuckDB foreign
+ * table that lacks an alias one that matches its name. For Postgres that's the
+ * same query.
  */
 static bool
-AddForeignTableAliases(Node *node, void *context) {
+PrepareForeignTables(Node *node, void *context) {
 	if (node == NULL) {
 		return false;
 	}
@@ -672,23 +706,28 @@ AddForeignTableAliases(Node *node, void *context) {
 	if (IsA(node, Query)) {
 		Query *query = (Query *)node;
 		foreach_node(RangeTblEntry, rte, query->rtable) {
-			if (rte->rtekind == RTE_RELATION && rte->alias == NULL &&
-			    pgduckdb::pgduckdb_is_foreign_relation(rte->relid)) {
+			if (rte->rtekind != RTE_RELATION || !pgduckdb::pgduckdb_is_foreign_relation(rte->relid)) {
+				continue;
+			}
+
+			CheckForeignTablePrivileges(query, rte);
+
+			if (rte->alias == NULL) {
 				rte->alias = makeAlias(rte->eref->aliasname, NIL);
 			}
 		}
 
 #if PG_VERSION_NUM >= 160000
-		return query_tree_walker(query, AddForeignTableAliases, context, 0);
+		return query_tree_walker(query, PrepareForeignTables, context, 0);
 #else
-		return query_tree_walker(query, (bool (*)())((void *)AddForeignTableAliases), context, 0);
+		return query_tree_walker(query, (bool (*)())((void *)PrepareForeignTables), context, 0);
 #endif
 	}
 
 #if PG_VERSION_NUM >= 160000
-	return expression_tree_walker(node, AddForeignTableAliases, context);
+	return expression_tree_walker(node, PrepareForeignTables, context);
 #else
-	return expression_tree_walker(node, (bool (*)())((void *)AddForeignTableAliases), context);
+	return expression_tree_walker(node, (bool (*)())((void *)PrepareForeignTables), context);
 #endif
 }
 
@@ -710,7 +749,7 @@ AddForeignTableAliases(Node *node, void *context) {
 char *
 pgduckdb_get_querydef(Query *query) {
 	outermost_query = true;
-	AddForeignTableAliases((Node *)query, NULL);
+	PrepareForeignTables((Node *)query, NULL);
 	auto save_nestlevel = NewGUCNestLevel();
 	SetConfigOption("DateStyle", "ISO, YMD", PGC_USERSET, PGC_S_SESSION);
 	char *result = pgduckdb_pg_get_querydef_internal(query, false);

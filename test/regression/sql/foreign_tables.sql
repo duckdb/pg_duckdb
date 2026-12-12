@@ -250,6 +250,47 @@ CREATE FOREIGN TABLE ft_other_server () SERVER ft_secret_server OPTIONS (locatio
 DROP SERVER ft_secret_server;
 CREATE FOREIGN TABLE ft_other_server () SERVER ft_no_server OPTIONS (location '../../data/iris.parquet');
 
+-- The privileges of a foreign table are checked like those of any other table
+CREATE ROLE ft_reader IN ROLE duckdb_group, pg_read_server_files, pg_write_server_files;
+CREATE ROLE ft_view_owner IN ROLE duckdb_group, pg_read_server_files, pg_write_server_files;
+SET ROLE ft_reader;
+SELECT count(*) FROM ft_inline;
+SELECT count(*) FROM pg_varieties WHERE variety IN (SELECT variety FROM ft_inline);
+RESET ROLE;
+GRANT SELECT ON pg_varieties TO ft_reader;
+GRANT SELECT (variety) ON ft_inline TO ft_reader;
+SET ROLE ft_reader;
+SELECT count(*) FROM ft_inline;
+SELECT count(*) FROM pg_varieties WHERE variety IN (SELECT variety FROM ft_inline);
+SELECT variety, count(*) FROM ft_inline GROUP BY variety ORDER BY variety;
+SELECT max("sepal.length") FROM ft_inline;
+SELECT * FROM ft_inline LIMIT 1;
+RESET ROLE;
+-- A table that is read through a view is checked for the owner of the view
+GRANT SELECT ON ft_inline_view TO ft_reader;
+SET ROLE ft_reader;
+SELECT * FROM ft_inline_view ORDER BY variety;
+RESET ROLE;
+ALTER VIEW ft_inline_view OWNER TO ft_view_owner;
+SET ROLE ft_reader;
+SELECT * FROM ft_inline_view ORDER BY variety;
+RESET ROLE;
+GRANT SELECT ON ft_inline TO ft_view_owner;
+SET ROLE ft_reader;
+SELECT * FROM ft_inline_view ORDER BY variety;
+RESET ROLE;
+-- A prepared statement is checked for the role that executes it
+PREPARE ft_privileges AS SELECT max("sepal.length") FROM ft_inline;
+EXECUTE ft_privileges;
+SET ROLE ft_reader;
+EXECUTE ft_privileges;
+RESET ROLE;
+EXECUTE ft_privileges;
+DEALLOCATE ft_privileges;
+ALTER VIEW ft_inline_view OWNER TO CURRENT_USER;
+REVOKE ALL ON ft_inline, ft_inline_view, pg_varieties FROM ft_reader, ft_view_owner;
+DROP ROLE ft_reader, ft_view_owner;
+
 -- Foreign tables are read-only
 INSERT INTO ft_inline VALUES (1, 2, 3, 4, 'x');
 UPDATE ft_inline SET variety = 'x';

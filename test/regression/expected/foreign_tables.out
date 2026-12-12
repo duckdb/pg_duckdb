@@ -510,6 +510,93 @@ HINT:  Use a server of the duckdb foreign data wrapper with type 'foreign_table'
 DROP SERVER ft_secret_server;
 CREATE FOREIGN TABLE ft_other_server () SERVER ft_no_server OPTIONS (location '../../data/iris.parquet');
 ERROR:  server "ft_no_server" does not exist
+-- The privileges of a foreign table are checked like those of any other table
+CREATE ROLE ft_reader IN ROLE duckdb_group, pg_read_server_files, pg_write_server_files;
+CREATE ROLE ft_view_owner IN ROLE duckdb_group, pg_read_server_files, pg_write_server_files;
+SET ROLE ft_reader;
+SELECT count(*) FROM ft_inline;
+ERROR:  permission denied for foreign table ft_inline
+SELECT count(*) FROM pg_varieties WHERE variety IN (SELECT variety FROM ft_inline);
+ERROR:  permission denied for foreign table ft_inline
+RESET ROLE;
+GRANT SELECT ON pg_varieties TO ft_reader;
+GRANT SELECT (variety) ON ft_inline TO ft_reader;
+SET ROLE ft_reader;
+SELECT count(*) FROM ft_inline;
+ count 
+-------
+   150
+(1 row)
+
+SELECT count(*) FROM pg_varieties WHERE variety IN (SELECT variety FROM ft_inline);
+ count 
+-------
+     3
+(1 row)
+
+SELECT variety, count(*) FROM ft_inline GROUP BY variety ORDER BY variety;
+  variety   | count 
+------------+-------
+ Setosa     |    50
+ Versicolor |    50
+ Virginica  |    50
+(3 rows)
+
+SELECT max("sepal.length") FROM ft_inline;
+ERROR:  permission denied for foreign table ft_inline
+SELECT * FROM ft_inline LIMIT 1;
+ERROR:  permission denied for foreign table ft_inline
+RESET ROLE;
+-- A table that is read through a view is checked for the owner of the view
+GRANT SELECT ON ft_inline_view TO ft_reader;
+SET ROLE ft_reader;
+SELECT * FROM ft_inline_view ORDER BY variety;
+  variety   | cnt 
+------------+-----
+ Setosa     |  50
+ Versicolor |  50
+ Virginica  |  50
+(3 rows)
+
+RESET ROLE;
+ALTER VIEW ft_inline_view OWNER TO ft_view_owner;
+SET ROLE ft_reader;
+SELECT * FROM ft_inline_view ORDER BY variety;
+ERROR:  permission denied for foreign table ft_inline
+RESET ROLE;
+GRANT SELECT ON ft_inline TO ft_view_owner;
+SET ROLE ft_reader;
+SELECT * FROM ft_inline_view ORDER BY variety;
+  variety   | cnt 
+------------+-----
+ Setosa     |  50
+ Versicolor |  50
+ Virginica  |  50
+(3 rows)
+
+RESET ROLE;
+-- A prepared statement is checked for the role that executes it
+PREPARE ft_privileges AS SELECT max("sepal.length") FROM ft_inline;
+EXECUTE ft_privileges;
+ max 
+-----
+ 7.9
+(1 row)
+
+SET ROLE ft_reader;
+EXECUTE ft_privileges;
+ERROR:  permission denied for foreign table ft_inline
+RESET ROLE;
+EXECUTE ft_privileges;
+ max 
+-----
+ 7.9
+(1 row)
+
+DEALLOCATE ft_privileges;
+ALTER VIEW ft_inline_view OWNER TO CURRENT_USER;
+REVOKE ALL ON ft_inline, ft_inline_view, pg_varieties FROM ft_reader, ft_view_owner;
+DROP ROLE ft_reader, ft_view_owner;
 -- Foreign tables are read-only
 INSERT INTO ft_inline VALUES (1, 2, 3, 4, 'x');
 ERROR:  DuckDB foreign tables are read-only
