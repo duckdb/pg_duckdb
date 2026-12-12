@@ -315,6 +315,25 @@ ALTER VIEW ft_inline_view OWNER TO CURRENT_USER;
 REVOKE ALL ON ft_inline, ft_inline_view, pg_varieties FROM ft_reader, ft_view_owner;
 DROP ROLE ft_reader, ft_view_owner;
 
+-- The location is not read for a role that is not allowed to create the table
+CREATE ROLE ft_creator IN ROLE duckdb_group, pg_read_server_files, pg_write_server_files;
+CREATE SCHEMA ft_private;
+SET ROLE ft_creator;
+CREATE FOREIGN TABLE ft_private.ft_created () SERVER duckdb OPTIONS (location '../../data/missing.parquet');
+RESET ROLE;
+GRANT ALL ON SCHEMA ft_private TO ft_creator;
+REVOKE USAGE ON FOREIGN SERVER duckdb FROM PUBLIC;
+SET ROLE ft_creator;
+CREATE FOREIGN TABLE ft_private.ft_created () SERVER duckdb OPTIONS (location '../../data/missing.parquet');
+RESET ROLE;
+GRANT USAGE ON FOREIGN SERVER duckdb TO PUBLIC;
+SET ROLE ft_creator;
+CREATE FOREIGN TABLE ft_private.ft_created () SERVER duckdb OPTIONS (location '../../data/iris.parquet');
+SELECT count(*) FROM ft_private.ft_created;
+RESET ROLE;
+DROP SCHEMA ft_private CASCADE;
+DROP ROLE ft_creator;
+
 -- Of the definition of a foreign table only the parts that are used to read
 -- it can be changed
 ALTER FOREIGN TABLE ft_inline RENAME COLUMN variety TO kind;

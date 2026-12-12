@@ -19,6 +19,7 @@ extern "C" {
 #include "fmgr.h"
 #include "catalog/pg_authid_d.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_foreign_server.h"
 #include "foreign/foreign.h"
 #include "funcapi.h"
 #include "nodes/print.h"
@@ -38,6 +39,7 @@ extern "C" {
 #include "miscadmin.h"
 #include "lib/stringinfo.h"
 #include "rewrite/rewriteHandler.h"
+#include "utils/acl.h"
 #include "utils/ruleutils.h"
 #include "utils/formatting.h"
 
@@ -952,6 +954,22 @@ DuckdbHandleCreateForeignTableStmt(CreateForeignTableStmt *stmt) {
 	reader = pgduckdb::ForeignTableReader(location, format, reader);
 
 	if (stmt->base.tableElts == NIL) {
+		/*
+		 * Postgres checks the privileges for creating the table when it
+		 * creates it, which is after we have read the location to find the
+		 * columns. Don't read anything for a role that cannot create the
+		 * table.
+		 */
+		RangeVarGetAndCheckCreationNamespace(stmt->base.relation, NoLock, NULL);
+#if PG_VERSION_NUM >= 160000
+		AclResult aclresult = object_aclcheck(ForeignServerRelationId, server->serverid, GetUserId(), ACL_USAGE);
+#else
+		AclResult aclresult = pg_foreign_server_aclcheck(server->serverid, GetUserId(), ACL_USAGE);
+#endif
+		if (aclresult != ACLCHECK_OK) {
+			aclcheck_error(aclresult, OBJECT_FOREIGN_SERVER, server->servername);
+		}
+
 		char *function_call = pgduckdb::BuildForeignTableFunctionCall(reader, location, options);
 		stmt->base.tableElts = pgduckdb::InferForeignTableColumns(function_call);
 	}
