@@ -654,6 +654,62 @@ DEALLOCATE ft_privileges;
 ALTER VIEW ft_inline_view OWNER TO CURRENT_USER;
 REVOKE ALL ON ft_inline, ft_inline_view, pg_varieties FROM ft_reader, ft_view_owner;
 DROP ROLE ft_reader, ft_view_owner;
+-- Of the definition of a foreign table only the parts that are used to read
+-- it can be changed
+ALTER FOREIGN TABLE ft_inline RENAME COLUMN variety TO kind;
+ERROR:  Renaming a column of a DuckDB foreign table is not supported
+ALTER TABLE ft_inline RENAME COLUMN variety TO kind;
+ERROR:  Renaming a column of a DuckDB foreign table is not supported
+ALTER FOREIGN TABLE ft_inline ADD COLUMN extra int;
+ERROR:  This ALTER TABLE command is not supported for DuckDB foreign tables
+HINT:  The options, the owner, the name and the schema of the table can be changed, and columns can be dropped. For other changes the table has to be created again.
+ALTER FOREIGN TABLE ft_inline ALTER COLUMN variety TYPE varchar(10);
+ERROR:  This ALTER TABLE command is not supported for DuckDB foreign tables
+HINT:  The options, the owner, the name and the schema of the table can be changed, and columns can be dropped. For other changes the table has to be created again.
+ALTER FOREIGN TABLE ft_inline ALTER COLUMN variety SET NOT NULL;
+ERROR:  This ALTER TABLE command is not supported for DuckDB foreign tables
+HINT:  The options, the owner, the name and the schema of the table can be changed, and columns can be dropped. For other changes the table has to be created again.
+ALTER FOREIGN TABLE ft_inline ALTER COLUMN variety OPTIONS (ADD column_name 'kind');
+ERROR:  This ALTER TABLE command is not supported for DuckDB foreign tables
+HINT:  The options, the owner, the name and the schema of the table can be changed, and columns can be dropped. For other changes the table has to be created again.
+ALTER FOREIGN TABLE ft_inline ADD CONSTRAINT ft_check CHECK (variety <> '');
+ERROR:  This ALTER TABLE command is not supported for DuckDB foreign tables
+HINT:  The options, the owner, the name and the schema of the table can be changed, and columns can be dropped. For other changes the table has to be created again.
+ALTER FOREIGN TABLE ft_inline OPTIONS (SET location '../../data/iris.parquet'), ADD COLUMN extra int;
+ERROR:  This ALTER TABLE command is not supported for DuckDB foreign tables
+HINT:  The options, the owner, the name and the schema of the table can be changed, and columns can be dropped. For other changes the table has to be created again.
+CREATE FOREIGN TABLE ft_column_options (variety text OPTIONS (column_name 'kind'))
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.parquet'
+  );
+ERROR:  The columns of a duckdb foreign table do not take options
+CREATE FOREIGN TABLE ft_column_options (variety text NOT NULL DEFAULT 'Setosa')
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.parquet'
+  );
+ERROR:  DuckDB foreign tables do not support column constraints and defaults
+-- It cannot be read through another table either, Postgres would do that
+CREATE TABLE ft_parent (variety text) PARTITION BY LIST (variety);
+ALTER TABLE ft_parent ATTACH PARTITION ft_inline FOR VALUES IN ('Setosa');
+ERROR:  A DuckDB foreign table cannot be a partition
+DROP TABLE ft_parent;
+CREATE TABLE ft_parent (variety text);
+ALTER FOREIGN TABLE ft_inline INHERIT ft_parent;
+ERROR:  This ALTER TABLE command is not supported for DuckDB foreign tables
+HINT:  The options, the owner, the name and the schema of the table can be changed, and columns can be dropped. For other changes the table has to be created again.
+ALTER TABLE ft_parent INHERIT ft_inline;
+ERROR:  Inheriting from a DuckDB foreign table is not supported
+DROP TABLE ft_parent;
+CREATE TABLE ft_child () INHERITS (ft_inline);
+ERROR:  Inheriting from a DuckDB foreign table is not supported
+SELECT ftoptions FROM pg_foreign_table WHERE ftrelid = 'ft_inline'::regclass;
+                                       ftoptions                                        
+----------------------------------------------------------------------------------------
+ {location=../../data/iris.csv,reader=read_csv,format=csv,"options={\"header\": true}"}
+(1 row)
+
 -- A Postgres table can be filled from a foreign table
 CREATE TABLE ft_inserted (variety text, cnt bigint);
 INSERT INTO ft_inserted SELECT variety, count(*) FROM ft_inline GROUP BY variety;

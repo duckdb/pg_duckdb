@@ -315,6 +315,37 @@ ALTER VIEW ft_inline_view OWNER TO CURRENT_USER;
 REVOKE ALL ON ft_inline, ft_inline_view, pg_varieties FROM ft_reader, ft_view_owner;
 DROP ROLE ft_reader, ft_view_owner;
 
+-- Of the definition of a foreign table only the parts that are used to read
+-- it can be changed
+ALTER FOREIGN TABLE ft_inline RENAME COLUMN variety TO kind;
+ALTER TABLE ft_inline RENAME COLUMN variety TO kind;
+ALTER FOREIGN TABLE ft_inline ADD COLUMN extra int;
+ALTER FOREIGN TABLE ft_inline ALTER COLUMN variety TYPE varchar(10);
+ALTER FOREIGN TABLE ft_inline ALTER COLUMN variety SET NOT NULL;
+ALTER FOREIGN TABLE ft_inline ALTER COLUMN variety OPTIONS (ADD column_name 'kind');
+ALTER FOREIGN TABLE ft_inline ADD CONSTRAINT ft_check CHECK (variety <> '');
+ALTER FOREIGN TABLE ft_inline OPTIONS (SET location '../../data/iris.parquet'), ADD COLUMN extra int;
+CREATE FOREIGN TABLE ft_column_options (variety text OPTIONS (column_name 'kind'))
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.parquet'
+  );
+CREATE FOREIGN TABLE ft_column_options (variety text NOT NULL DEFAULT 'Setosa')
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.parquet'
+  );
+-- It cannot be read through another table either, Postgres would do that
+CREATE TABLE ft_parent (variety text) PARTITION BY LIST (variety);
+ALTER TABLE ft_parent ATTACH PARTITION ft_inline FOR VALUES IN ('Setosa');
+DROP TABLE ft_parent;
+CREATE TABLE ft_parent (variety text);
+ALTER FOREIGN TABLE ft_inline INHERIT ft_parent;
+ALTER TABLE ft_parent INHERIT ft_inline;
+DROP TABLE ft_parent;
+CREATE TABLE ft_child () INHERITS (ft_inline);
+SELECT ftoptions FROM pg_foreign_table WHERE ftrelid = 'ft_inline'::regclass;
+
 -- A Postgres table can be filled from a foreign table
 CREATE TABLE ft_inserted (variety text, cnt bigint);
 INSERT INTO ft_inserted SELECT variety, count(*) FROM ft_inline GROUP BY variety;

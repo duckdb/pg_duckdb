@@ -3,6 +3,7 @@ extern "C" {
 
 #include "access/htup_details.h"
 #include "access/reloptions.h"
+#include "catalog/pg_attribute.h"
 #include "catalog/pg_foreign_data_wrapper.h"
 #include "catalog/pg_foreign_server.h"
 #include "catalog/pg_foreign_table.h"
@@ -408,8 +409,9 @@ pgduckdb_fdw_validator(PG_FUNCTION_ARGS) {
 	using namespace pgduckdb::pg;
 	Oid catalog = PG_GETARG_OID(1);
 
-	if (catalog == ForeignTableRelidIndexId) {
-		elog(ERROR, "pgduckdb FDW only support 'SERVER' and 'USER MAPPING' and 'FOREIGN TABLE' objects.");
+	if (catalog == AttributeRelationId) {
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+		                errmsg("The columns of a duckdb foreign table do not take options")));
 	}
 
 	List *options_list = untransformRelOptions(PG_GETARG_DATUM(0));
