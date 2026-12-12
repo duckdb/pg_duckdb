@@ -11,6 +11,8 @@ extern "C" {
 #include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
+#include "utils/rel.h"
+#include "utils/relcache.h"
 }
 
 #include "pgduckdb/vendor/pg_list.hpp"
@@ -18,11 +20,11 @@ extern "C" {
 /*
  * A DuckDB foreign table is a Postgres catalog entry only, nothing is created
  * for it in DuckDB. When a query that uses the table is deparsed for DuckDB,
- * the table is replaced by a call of the DuckDB table function that reads its
- * location, see pgduckdb_relation_name. That way there is no state in DuckDB
- * that needs to be kept in sync with the Postgres catalog: a query always uses
- * the current definition of the table, in every backend and regardless of how
- * earlier transactions ended.
+ * the table is replaced by a subquery that calls the DuckDB table function
+ * that reads its location, see ForeignTableSubquery. That way there is no
+ * state in DuckDB that needs to be kept in sync with the Postgres catalog: a
+ * query always uses the current definition of the table, in every backend and
+ * regardless of how earlier transactions ended.
  */
 
 namespace {
@@ -42,6 +44,19 @@ AppendStringConstant(StringInfo buf, const char *value) {
 		appendStringInfoChar(buf, *c);
 	}
 	appendStringInfoChar(buf, '\'');
+}
+
+/* Appends a name as a quoted DuckDB identifier. */
+void
+AppendIdentifier(StringInfo buf, const char *name) {
+	appendStringInfoChar(buf, '"');
+	for (const char *c = name; *c != '\0'; c++) {
+		if (*c == '"') {
+			appendStringInfoChar(buf, '"');
+		}
+		appendStringInfoChar(buf, *c);
+	}
+	appendStringInfoChar(buf, '"');
 }
 
 /*
@@ -382,6 +397,42 @@ ForeignTableFunctionCall(Oid relation_oid) {
 
 	reader = ForeignTableReader(location, format, reader);
 	return BuildForeignTableFunctionCall(reader, location, options);
+}
+
+char *
+ForeignTableSubquery(Oid relation_oid) {
+	StringInfoData buf;
+	initStringInfo(&buf);
+	appendStringInfoString(&buf, "(SELECT ");
+
+	Relation relation = RelationIdGetRelation(relation_oid);
+	if (!RelationIsValid(relation)) {
+		elog(ERROR, "cache lookup failed for relation %u", relation_oid);
+	}
+
+	TupleDesc desc = RelationGetDescr(relation);
+	bool has_columns = false;
+	for (int i = 0; i < desc->natts; i++) {
+		Form_pg_attribute attr = TupleDescAttr(desc, i);
+		if (attr->attisdropped) {
+			continue;
+		}
+
+		if (has_columns) {
+			appendStringInfoString(&buf, ", ");
+		}
+		AppendIdentifier(&buf, NameStr(attr->attname));
+		has_columns = true;
+	}
+	RelationClose(relation);
+
+	if (!has_columns) {
+		ereport(ERROR, (errcode(ERRCODE_FDW_TABLE_NOT_FOUND),
+		                errmsg("DuckDB foreign table \"%s\" has no columns", get_rel_name(relation_oid))));
+	}
+
+	appendStringInfo(&buf, " FROM %s)", ForeignTableFunctionCall(relation_oid));
+	return buf.data;
 }
 
 } // namespace pgduckdb

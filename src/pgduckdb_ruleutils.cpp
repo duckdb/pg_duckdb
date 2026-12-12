@@ -634,10 +634,11 @@ char *
 pgduckdb_relation_name(Oid relation_oid) {
 	/*
 	 * DuckDB foreign tables don't exist in the DuckDB catalog. We read them
-	 * by calling the DuckDB table function that they are defined with.
+	 * with a subquery that calls the DuckDB table function that they are
+	 * defined with.
 	 */
 	if (pgduckdb::pgduckdb_is_foreign_relation(relation_oid)) {
-		return pgduckdb::ForeignTableFunctionCall(relation_oid);
+		return pgduckdb::ForeignTableSubquery(relation_oid);
 	}
 
 	HeapTuple tp = SearchSysCache1(RELOID, ObjectIdGetDatum(relation_oid));
@@ -690,12 +691,15 @@ CheckForeignTablePrivileges(Query *query, RangeTblEntry *rte) {
  *
  * The privileges of the tables are checked.
  *
- * A foreign table is deparsed as a call of a DuckDB table function, so columns
+ * A foreign table is deparsed as a subquery, which needs an alias, and columns
  * that are qualified with the name of the table can only be resolved if that
- * call has the name of the table as its alias. Postgres only prints an alias
- * for a table if the RTE has one, so we give every RTE of a DuckDB foreign
- * table that lacks an alias one that matches its name. For Postgres that's the
- * same query.
+ * alias is the name of the table. Postgres only prints an alias for a table if
+ * the RTE has one, so we give every RTE of a DuckDB foreign table that lacks
+ * an alias one that matches its name. For Postgres that's the same query.
+ *
+ * Postgres prints ONLY in front of a table that is read without its children.
+ * A DuckDB foreign table cannot have children and DuckDB does not know the
+ * keyword, so we mark the table as read with its children.
  */
 static bool
 PrepareForeignTables(Node *node, void *context) {
@@ -715,6 +719,7 @@ PrepareForeignTables(Node *node, void *context) {
 			if (rte->alias == NULL) {
 				rte->alias = makeAlias(rte->eref->aliasname, NIL);
 			}
+			rte->inh = true;
 		}
 
 #if PG_VERSION_NUM >= 160000

@@ -42,4 +42,14 @@ char *BuildForeignTableFunctionCall(const char *reader, const char *location, co
 /* Builds the DuckDB table function call that reads the given foreign table. */
 char *ForeignTableFunctionCall(Oid relation_oid);
 
+/*
+ * Builds the subquery that a DuckDB foreign table is replaced with in a query
+ * for DuckDB, e.g. (SELECT "id", "name" FROM read_csv('file.csv')). It selects
+ * the columns of the foreign table in the order that they have in Postgres.
+ * The file can have them in another order and can have more columns, and
+ * Postgres relies on that order where columns are assigned by position, like
+ * for the column aliases in "FROM ft AS t(a, b)".
+ */
+char *ForeignTableSubquery(Oid relation_oid);
+
 } // namespace pgduckdb

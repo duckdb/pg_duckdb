@@ -139,7 +139,7 @@ SELECT count(*) FROM ft_inline;
 SELECT variety::int FROM ft_inline LIMIT 1;
 ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) Conversion Error: Could not convert string 'Setosa' to INT32 when casting from source column variety
 
-LINE 1: SELECT (variety)::integer AS variety FROM read_parquet('../../data/iris...
+LINE 1: SELECT (variety)::integer AS variety FROM (SELECT "sepal.length", "sepal...
                         ^^^^^^^^^
 SELECT count(*) FROM ft_inline;
  count 
@@ -510,6 +510,63 @@ HINT:  Use a server of the duckdb foreign data wrapper with type 'foreign_table'
 DROP SERVER ft_secret_server;
 CREATE FOREIGN TABLE ft_other_server () SERVER ft_no_server OPTIONS (location '../../data/iris.parquet');
 ERROR:  server "ft_no_server" does not exist
+-- A foreign table has its own list of columns, which can be a part of the
+-- columns of the file and in another order. Column aliases are assigned by
+-- position in that list.
+CREATE FOREIGN TABLE ft_columns (variety text, "petal.length" float8, "sepal.length" float8)
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.parquet'
+  );
+SELECT * FROM ft_columns ORDER BY 3, 2, 1 LIMIT 2;
+ variety | petal.length | sepal.length 
+---------+--------------+--------------
+ Setosa  |          1.1 |          4.3
+ Setosa  |          1.3 |          4.4
+(2 rows)
+
+SELECT kind, sepal FROM ft_columns AS t(kind, petal, sepal) ORDER BY sepal DESC, kind LIMIT 2;
+   kind    | sepal 
+-----------+-------
+ Virginica |   7.9
+ Virginica |   7.7
+(2 rows)
+
+SELECT t.kind, count(*) FROM ft_columns AS t(kind) WHERE t.kind <> 'Setosa' GROUP BY t.kind ORDER BY t.kind;
+    kind    | count 
+------------+-------
+ Versicolor |    50
+ Virginica  |    50
+(2 rows)
+
+ALTER FOREIGN TABLE ft_columns DROP COLUMN "petal.length";
+SELECT kind, sepal FROM ft_columns AS t(kind, sepal) ORDER BY sepal DESC, kind LIMIT 2;
+   kind    | sepal 
+-----------+-------
+ Virginica |   7.9
+ Virginica |   7.7
+(2 rows)
+
+SELECT count(*) FROM ONLY ft_columns;
+ count 
+-------
+   150
+(1 row)
+
+DROP FOREIGN TABLE ft_columns;
+-- All columns of the foreign table have to be in the file
+CREATE FOREIGN TABLE ft_columns (variety text, missing int)
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.parquet'
+  );
+SELECT variety FROM ft_columns LIMIT 1;
+ERROR:  (PGDuckDB/CreatePlan) Prepared query returned an error: Binder Error: Referenced column "missing" not found in FROM clause!
+Candidate bindings: "sepal.length"
+
+LINE 1: SELECT variety FROM (SELECT "variety", "missing" FROM read_parquet('../../data/iris.parquet'))...
+                                               ^^^^^^^^^
+DROP FOREIGN TABLE ft_columns;
 -- The privileges of a foreign table are checked like those of any other table
 CREATE ROLE ft_reader IN ROLE duckdb_group, pg_read_server_files, pg_write_server_files;
 CREATE ROLE ft_view_owner IN ROLE duckdb_group, pg_read_server_files, pg_write_server_files;

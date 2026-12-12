@@ -250,6 +250,30 @@ CREATE FOREIGN TABLE ft_other_server () SERVER ft_secret_server OPTIONS (locatio
 DROP SERVER ft_secret_server;
 CREATE FOREIGN TABLE ft_other_server () SERVER ft_no_server OPTIONS (location '../../data/iris.parquet');
 
+-- A foreign table has its own list of columns, which can be a part of the
+-- columns of the file and in another order. Column aliases are assigned by
+-- position in that list.
+CREATE FOREIGN TABLE ft_columns (variety text, "petal.length" float8, "sepal.length" float8)
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.parquet'
+  );
+SELECT * FROM ft_columns ORDER BY 3, 2, 1 LIMIT 2;
+SELECT kind, sepal FROM ft_columns AS t(kind, petal, sepal) ORDER BY sepal DESC, kind LIMIT 2;
+SELECT t.kind, count(*) FROM ft_columns AS t(kind) WHERE t.kind <> 'Setosa' GROUP BY t.kind ORDER BY t.kind;
+ALTER FOREIGN TABLE ft_columns DROP COLUMN "petal.length";
+SELECT kind, sepal FROM ft_columns AS t(kind, sepal) ORDER BY sepal DESC, kind LIMIT 2;
+SELECT count(*) FROM ONLY ft_columns;
+DROP FOREIGN TABLE ft_columns;
+-- All columns of the foreign table have to be in the file
+CREATE FOREIGN TABLE ft_columns (variety text, missing int)
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.parquet'
+  );
+SELECT variety FROM ft_columns LIMIT 1;
+DROP FOREIGN TABLE ft_columns;
+
 -- The privileges of a foreign table are checked like those of any other table
 CREATE ROLE ft_reader IN ROLE duckdb_group, pg_read_server_files, pg_write_server_files;
 CREATE ROLE ft_view_owner IN ROLE duckdb_group, pg_read_server_files, pg_write_server_files;
