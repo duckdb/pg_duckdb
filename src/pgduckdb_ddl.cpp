@@ -62,169 +62,75 @@ namespace pgduckdb {
 DDLType top_level_duckdb_ddl_type = DDLType::NONE;
 bool refreshing_materialized_view = false;
 
-struct ForeignCreateTableOptions {
-	ForeignCreateTableOptions()
-	    : is_foreign(false), reader(nullptr), location(nullptr), options(nullptr), format(nullptr) {
-	}
-
-	bool is_foreign;
-	char *reader;
-	char *location;
-	Jsonb *options;
-	char *format;
-};
-
-ForeignCreateTableOptions pending_foreign_create_table_options;
-
-static void
-ResetPendingForeignCreateTableOptions() {
-	if (pending_foreign_create_table_options.reader) {
-		pfree(pending_foreign_create_table_options.reader);
-	}
-	if (pending_foreign_create_table_options.location) {
-		pfree(pending_foreign_create_table_options.location);
-	}
-	if (pending_foreign_create_table_options.options) {
-		pfree(pending_foreign_create_table_options.options);
-	}
-	if (pending_foreign_create_table_options.format) {
-		pfree(pending_foreign_create_table_options.format);
-	}
-	pending_foreign_create_table_options.is_foreign = false;
-	pending_foreign_create_table_options.reader = nullptr;
-	pending_foreign_create_table_options.location = nullptr;
-	pending_foreign_create_table_options.options = nullptr;
-	pending_foreign_create_table_options.format = nullptr;
-}
-
+/*
+ * Returns the columns that DuckDB finds in the source of a foreign table, as
+ * a list of ColumnDefs. The source is given as the call of the DuckDB table
+ * function that reads it. DuckDB objects are alive in here, so errors are
+ * thrown as exceptions instead of raised with ereport.
+ */
 static List *
-InferForeignTableColumns(const pgduckdb::ForeignCreateTableOptions &opts) {
-	std::string function_call = pgduckdb::BuildForeignTableFunctionCall(opts.reader, opts.location, opts.options);
-	std::string query = "SELECT * FROM " + function_call + " LIMIT 0";
+InferForeignTableColumns(const char *function_call) {
+	std::string query = std::string("SELECT * FROM ") + function_call + " LIMIT 0";
+	elog(DEBUG1, "(PGDuckDB/InferForeignTableColumns) %s", query.c_str());
+
 	auto connection = pgduckdb::DuckDBManager::GetConnection();
-	elog(DEBUG1, "duckdb foreign column inference query: %s", query.c_str());
-	auto prepared = connection->Prepare(query);
+	auto prepared = connection->context->Prepare(query);
 	if (prepared->HasError()) {
-		ereport(ERROR,
-		        (errcode(ERRCODE_SYNTAX_ERROR), errmsg("unable to prepare DuckDB query for foreign table inference"),
-		         errdetail("%s", prepared->GetError().c_str())));
+		prepared->GetErrorObject().Throw("Could not infer the columns of the foreign table: ");
 	}
+
 	const auto &types = prepared->GetTypes();
 	const auto &names = prepared->GetNames();
 	if (types.empty()) {
-		ereport(ERROR, (errcode(ERRCODE_SYNTAX_ERROR), errmsg("could not infer columns from foreign source")));
+		throw duckdb::InvalidInputException("Could not infer the columns of the foreign table");
 	}
 
 	List *columns = NIL;
 	for (duckdb::idx_t i = 0; i < types.size(); i++) {
 		const std::string &col_name = names[i].GetIdentifierName();
-
-		// Check if column name exceeds PostgreSQL's maximum identifier length
 		if (col_name.length() >= NAMEDATALEN) {
-			ereport(ERROR, (errcode(ERRCODE_NAME_TOO_LONG), errmsg("column name \"%s\" is too long", col_name.c_str()),
-			                errdetail("Column name length is %zu bytes, maximum is %d bytes.", col_name.length(),
-			                          NAMEDATALEN - 1)));
+			throw duckdb::InvalidInputException(
+			    "Column name \"%s\" of the foreign table is too long, the maximum is %d bytes", col_name,
+			    NAMEDATALEN - 1);
 		}
 
 		Oid postgres_type = pgduckdb::GetPostgresDuckDBType(types[i], true);
 		int32 typmod = pgduckdb::GetPostgresDuckDBTypemod(types[i]);
-		TypeName *type_name = makeTypeNameFromOid(postgres_type, typmod);
 		ColumnDef *column_def = makeNode(ColumnDef);
 		column_def->colname = pstrdup(col_name.c_str());
-		column_def->typeName = type_name;
-		column_def->inhcount = 0;
+		column_def->typeName = makeTypeNameFromOid(postgres_type, typmod);
 		column_def->is_local = true;
-		column_def->is_not_null = false;
-		column_def->is_from_type = false;
-		column_def->storage = 0;
-		column_def->raw_default = NULL;
-		column_def->cooked_default = NULL;
-		column_def->collClause = NULL;
-		column_def->constraints = NIL;
 		columns = lappend(columns, column_def);
 	}
 	return columns;
 }
 
-static bool
-ParseForeignTableOptions(List **options_ptr, pgduckdb::ForeignCreateTableOptions &out, bool remove_recognized) {
-	if (options_ptr == nullptr || *options_ptr == NULL) {
-		out.is_foreign = false;
-		return false;
-	}
-
-	List *options = *options_ptr;
+/*
+ * Takes the option with the given name out of the options of a CREATE FOREIGN
+ * TABLE statement and returns its value, or nullptr if it's not there.
+ */
+static char *
+TakeForeignTableOption(List **options, const char *name) {
+	char *value = nullptr;
 	ListCell *cell;
-
-	foreach (cell, options) {
+	foreach (cell, *options) {
 		DefElem *def = (DefElem *)lfirst(cell);
-		bool remove = false;
-
-		if (pg_strcasecmp(def->defname, "location") == 0) {
-			if (out.location != nullptr) {
-				ereport(ERROR, (errcode(ERRCODE_SYNTAX_ERROR), errmsg("duplicate location option")));
-			}
-			const char *value = defGetString(def);
-			if (value[0] == '\0') {
-				ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("location cannot be empty")));
-			}
-			out.location = pstrdup(value);
-			out.is_foreign = true;
-			remove = true;
-		} else if (pg_strcasecmp(def->defname, "options") == 0) {
-			if (out.options != nullptr) {
-				ereport(ERROR, (errcode(ERRCODE_SYNTAX_ERROR), errmsg("duplicate options option")));
-			}
-			const char *value = defGetString(def);
-			const char *json_value = (value[0] == '\0') ? "{}" : value;
-			Datum json_datum = DirectFunctionCall1(jsonb_in, CStringGetDatum(json_value));
-			out.options = DatumGetJsonbP(json_datum);
-			remove = true;
-		} else if (pg_strcasecmp(def->defname, "format") == 0) {
-			if (out.format != nullptr) {
-				ereport(ERROR, (errcode(ERRCODE_SYNTAX_ERROR), errmsg("duplicate format option")));
-			}
-			const char *value = defGetString(def);
-			if (value[0] == '\0') {
-				ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("format cannot be empty")));
-			}
-			if (out.format) {
-				pfree(out.format);
-			}
-			out.format = asc_tolower(value, strlen(value));
-			remove = true;
+		if (pg_strcasecmp(def->defname, name) != 0) {
+			continue;
 		}
 
-		if (remove && remove_recognized) {
-			options = foreach_delete_current(options, cell);
+		if (value != nullptr) {
+			ereport(ERROR, (errcode(ERRCODE_SYNTAX_ERROR), errmsg("option \"%s\" provided more than once", name)));
 		}
+		value = pstrdup(defGetString(def));
+		*options = foreach_delete_current(*options, cell);
 	}
+	return value;
+}
 
-	*options_ptr = options;
-
-	if (!out.is_foreign) {
-		if (out.options != nullptr || out.format != nullptr) {
-			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-			                errmsg("duckdb foreign options require a location option")));
-		}
-		return false;
-	}
-
-	if (out.reader == nullptr) {
-		if (out.format == nullptr || strcmp(out.format, "parquet") == 0) {
-			out.reader = pstrdup("read_parquet");
-		} else if (strcmp(out.format, "csv") == 0) {
-			out.reader = pstrdup("read_csv");
-		} else if (strcmp(out.format, "json") == 0) {
-			out.reader = pstrdup("read_json");
-		} else {
-			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-			                errmsg("Unsupported duckdb_foreign_format '%s'", out.format),
-			                errhint("Supported formats are parquet, csv, and json.")));
-		}
-	}
-
-	return true;
+static List *
+AppendForeignTableOption(List *options, const char *name, const char *value) {
+	return lappend(options, makeDefElem(pstrdup(name), (Node *)makeString(pstrdup(value)), -1));
 }
 
 bool
@@ -574,6 +480,7 @@ DropViewPreCheck(DropStmt *stmt) {
 	}
 }
 
+static void DuckdbHandleCreateForeignTableStmt(CreateForeignTableStmt *stmt);
 static void DuckdbHandleCreateForeignServerStmt(Node *parsetree);
 static void DuckdbHandleAlterForeignServerStmt(Node *parsetree);
 static void DuckdbHandleCreateUserMappingStmt(Node *parsetree);
@@ -606,7 +513,6 @@ DuckdbHandleDDLPost(PlannedStmt *pstmt) {
 static bool
 DuckdbHandleDDLPre(PlannedStmt *pstmt, const char *query_string) {
 	Node *parsetree = pstmt->utilityStmt;
-	pgduckdb::ResetPendingForeignCreateTableOptions();
 
 	/*
 	 * Time to check for disallowed mixed writes here. The handling for some of
@@ -786,62 +692,7 @@ DuckdbHandleDDLPre(PlannedStmt *pstmt, const char *query_string) {
 			MemoryContextSwitchTo(oldcontext);
 		}
 	} else if (IsA(parsetree, CreateForeignTableStmt)) {
-		auto stmt = castNode(CreateForeignTableStmt, parsetree);
-		if (stmt->servername == nullptr || pg_strcasecmp(stmt->servername, pgduckdb::ForeignTableServerName()) != 0) {
-			return false;
-		}
-
-		ForeignServer *server = GetForeignServerByName(stmt->servername, false);
-		if (server == nullptr) {
-			ereport(ERROR,
-			        (errcode(ERRCODE_UNDEFINED_OBJECT), errmsg("server \"%s\" does not exist", stmt->servername)));
-		}
-		ForeignDataWrapper *fdw = GetForeignDataWrapper(server->fdwid);
-		if (fdw == nullptr || strcmp(fdw->fdwname, "duckdb") != 0) {
-			ereport(ERROR, (errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
-			                errmsg("server \"%s\" must use the duckdb foreign data wrapper", stmt->servername)));
-		}
-
-		pgduckdb::ForeignCreateTableOptions external_options;
-		if (!ParseForeignTableOptions(&stmt->options, external_options, true)) {
-			ereport(ERROR, (errcode(ERRCODE_INVALID_TABLE_DEFINITION),
-			                errmsg("location option is required for DuckDB foreign tables")));
-		}
-
-		if (stmt->base.inhRelations != NIL || stmt->base.partspec != NULL || stmt->base.partbound != NULL ||
-		    stmt->base.ofTypename != NULL || stmt->base.constraints != NIL) {
-			ereport(
-			    ERROR,
-			    (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-			     errmsg("DuckDB foreign tables do not support inheritance, partitions, constraints, or typed tables")));
-		}
-
-		if (stmt->base.tableElts == NIL) {
-			stmt->base.tableElts = InferForeignTableColumns(external_options);
-		}
-
-		List *normalized_options = stmt->options;
-		normalized_options =
-		    lappend(normalized_options,
-		            makeDefElem(pstrdup("location"), (Node *)makeString(pstrdup(external_options.location)), -1));
-		normalized_options =
-		    lappend(normalized_options,
-		            makeDefElem(pstrdup("reader"), (Node *)makeString(pstrdup(external_options.reader)), -1));
-		if (external_options.format != nullptr) {
-			normalized_options =
-			    lappend(normalized_options,
-			            makeDefElem(pstrdup("format"), (Node *)makeString(pstrdup(external_options.format)), -1));
-		}
-		if (external_options.options != nullptr) {
-			StringInfoData json_text;
-			initStringInfo(&json_text);
-			JsonbToCString(&json_text, &external_options.options->root, VARSIZE(external_options.options));
-			normalized_options =
-			    lappend(normalized_options, makeDefElem(pstrdup("options"), (Node *)makeString(json_text.data), -1));
-			pfree(external_options.options);
-			external_options.options = nullptr;
-		}
-		stmt->options = normalized_options;
+		DuckdbHandleCreateForeignTableStmt(castNode(CreateForeignTableStmt, parsetree));
 		return false;
 	} else if (IsA(parsetree, RefreshMatViewStmt)) {
 		/* We need to set the top level DDL type to REFRESH_MATERIALIZED_VIEW
@@ -965,6 +816,80 @@ DuckdbHandleDDLPre(PlannedStmt *pstmt, const char *query_string) {
 	}
 
 	return false;
+}
+
+/*
+ * Completes the definition of a DuckDB foreign table: its columns are taken
+ * from the source when the statement has none, and the options are stored in
+ * a normalized form that includes the DuckDB table function that reads the
+ * source.
+ */
+static void
+DuckdbHandleCreateForeignTableStmt(CreateForeignTableStmt *stmt) {
+	if (stmt->servername == nullptr || pg_strcasecmp(stmt->servername, pgduckdb::ForeignTableServerName()) != 0) {
+		return;
+	}
+
+	ForeignServer *server = GetForeignServerByName(stmt->servername, false);
+	ForeignDataWrapper *fdw = GetForeignDataWrapper(server->fdwid);
+	if (strcmp(fdw->fdwname, "duckdb") != 0) {
+		ereport(ERROR, (errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+		                errmsg("server \"%s\" must use the duckdb foreign data wrapper", stmt->servername)));
+	}
+
+	if (stmt->base.inhRelations != NIL || stmt->base.partspec != NULL || stmt->base.partbound != NULL ||
+	    stmt->base.ofTypename != NULL || stmt->base.constraints != NIL) {
+		ereport(ERROR,
+		        (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+		         errmsg("DuckDB foreign tables do not support inheritance, partitions, constraints, or typed tables")));
+	}
+
+	char *location = pgduckdb::TakeForeignTableOption(&stmt->options, "location");
+	char *format = pgduckdb::TakeForeignTableOption(&stmt->options, "format");
+	char *options = pgduckdb::TakeForeignTableOption(&stmt->options, "options");
+
+	if (location == nullptr) {
+		ereport(ERROR, (errcode(ERRCODE_INVALID_TABLE_DEFINITION),
+		                errmsg("location option is required for DuckDB foreign tables")));
+	}
+	if (location[0] == '\0') {
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("location cannot be empty")));
+	}
+
+	if (format != nullptr) {
+		if (format[0] == '\0') {
+			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("format cannot be empty")));
+		}
+		format = asc_tolower(format, strlen(format));
+	}
+
+	const char *reader = pgduckdb::ForeignTableReaderForFormat(format);
+	if (reader == nullptr) {
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+		                errmsg("Unsupported format '%s' for duckdb foreign table", format),
+		                errhint("Supported formats are parquet, csv, and json.")));
+	}
+
+	Jsonb *options_jsonb = nullptr;
+	if (options != nullptr) {
+		const char *json_value = (options[0] == '\0') ? "{}" : options;
+		options_jsonb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(json_value)));
+	}
+
+	if (stmt->base.tableElts == NIL) {
+		char *function_call = pgduckdb::BuildForeignTableFunctionCall(reader, location, options_jsonb);
+		stmt->base.tableElts = pgduckdb::InferForeignTableColumns(function_call);
+	}
+
+	stmt->options = pgduckdb::AppendForeignTableOption(stmt->options, "location", location);
+	stmt->options = pgduckdb::AppendForeignTableOption(stmt->options, "reader", reader);
+	if (format != nullptr) {
+		stmt->options = pgduckdb::AppendForeignTableOption(stmt->options, "format", format);
+	}
+	if (options_jsonb != nullptr) {
+		stmt->options = pgduckdb::AppendForeignTableOption(
+		    stmt->options, "options", JsonbToCString(NULL, &options_jsonb->root, VARSIZE(options_jsonb)));
+	}
 }
 
 static void
@@ -1503,7 +1428,6 @@ DECLARE_PG_FUNCTION(duckdb_create_table_trigger) {
 		 * We're not installed, so don't mess with the query. Normally this
 		 * shouldn't happen, but better safe than sorry.
 		 */
-		pgduckdb::ResetPendingForeignCreateTableOptions();
 		PG_RETURN_NULL();
 	}
 
@@ -1552,7 +1476,6 @@ DECLARE_PG_FUNCTION(duckdb_create_table_trigger) {
 		/* No DuckDB tables were created so we don't need to do anything */
 		AtEOXact_GUC(false, save_nestlevel);
 		SPI_finish();
-		pgduckdb::ResetPendingForeignCreateTableOptions();
 		PG_RETURN_NULL();
 	}
 
@@ -1653,7 +1576,6 @@ DECLARE_PG_FUNCTION(duckdb_create_table_trigger) {
 		 * We don't want to forward DDL to DuckDB because we're syncing the
 		 * tables that are already there.
 		 */
-		pgduckdb::ResetPendingForeignCreateTableOptions();
 		PG_RETURN_NULL();
 	}
 

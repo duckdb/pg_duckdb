@@ -35,7 +35,7 @@ extern "C" {
 
 extern "C" {
 
-typedef enum { ANY, MD, S3, GCS, FOREIGN_TABLE, SENTINEL } FdwType;
+typedef enum { ANY, MD, S3, GCS, SENTINEL } FdwType;
 
 struct PGDuckDBFdwOption {
 	const char *optname;
