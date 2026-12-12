@@ -385,6 +385,57 @@ SELECT kind, count(*), max(sepal_length) FROM ft_nested_options GROUP BY kind OR
 (3 rows)
 
 DROP FOREIGN TABLE ft_nested_options;
+-- pg_dump writes the options as they are stored, so with the reader
+CREATE FOREIGN TABLE ft_dumped ("sepal.length" double precision, variety text)
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.csv',
+    reader   'read_csv',
+    format   'csv',
+    options  '{"header": true}'
+  );
+SELECT ftoptions FROM pg_foreign_table WHERE ftrelid = 'ft_dumped'::regclass;
+                                       ftoptions                                        
+----------------------------------------------------------------------------------------
+ {location=../../data/iris.csv,reader=read_csv,format=csv,"options={\"header\": true}"}
+(1 row)
+
+SELECT count(*), max("sepal.length") FROM ft_dumped;
+ count | max 
+-------+-----
+   150 | 7.9
+(1 row)
+
+DROP FOREIGN TABLE ft_dumped;
+CREATE FOREIGN TABLE ft_dumped ()
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/table.json',
+    reader   'read_json'
+  );
+SELECT ftoptions FROM pg_foreign_table WHERE ftrelid = 'ft_dumped'::regclass;
+                     ftoptions                     
+---------------------------------------------------
+ {location=../../data/table.json,reader=read_json}
+(1 row)
+
+SELECT count(*) FROM ft_dumped;
+ count 
+-------
+   100
+(1 row)
+
+DROP FOREIGN TABLE ft_dumped;
+CREATE FOREIGN TABLE ft_dumped () SERVER duckdb OPTIONS (location '../../data/iris.csv', reader 'read_csv', format 'json');
+ERROR:  Reader 'read_csv' does not read format 'json'
+HINT:  Set both options, the reader of this format is 'read_json'.
+CREATE FOREIGN TABLE ft_dumped () SERVER duckdb OPTIONS (location '../../data/iris.csv', reader 'read_text');
+ERROR:  Unsupported reader 'read_text' for duckdb foreign table
+HINT:  Supported readers are read_parquet, read_csv, and read_json.
+CREATE FOREIGN TABLE ft_dumped () SERVER duckdb OPTIONS (location '../../data/iris.csv', reader 'read_csv', reader 'read_csv');
+ERROR:  option "reader" provided more than once
+CREATE FOREIGN TABLE ft_dumped () SERVER duckdb OPTIONS (format 'csv');
+ERROR:  Missing required option 'location' for duckdb foreign table
 -- Foreign tables are read-only
 INSERT INTO ft_inline VALUES (1, 2, 3, 4, 'x');
 ERROR:  DuckDB foreign tables are read-only

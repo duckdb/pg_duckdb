@@ -287,37 +287,7 @@ ValidateForeignTableOptions(List *options_list, Oid context) {
 		}
 	}
 
-	// location is required for foreign tables
-	if (location == nullptr || *location == '\0') {
-		elog(ERROR, "Missing required option 'location' for duckdb foreign table");
-	}
-
-	/*
-	 * The reader is used as is in the queries that we send to DuckDB, so it
-	 * can only be one of the table functions that we support. It also has to
-	 * be the one that reads the format, otherwise changing only one of the two
-	 * with ALTER FOREIGN TABLE would silently keep reading the old way.
-	 */
-	const char *format_reader = pgduckdb::ForeignTableReaderForFormat(format);
-	if (format_reader == nullptr) {
-		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-		                errmsg("Unsupported format '%s' for duckdb foreign table", format),
-		                errhint("Supported formats are parquet, csv, and json.")));
-	}
-
-	if (reader != nullptr) {
-		if (!pgduckdb::IsSupportedForeignTableReader(reader)) {
-			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-			                errmsg("Unsupported reader '%s' for duckdb foreign table", reader),
-			                errhint("Supported readers are read_parquet, read_csv, and read_json.")));
-		}
-
-		if (format != nullptr && strcmp(reader, format_reader) != 0) {
-			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-			                errmsg("Reader '%s' does not read format '%s'", reader, format),
-			                errhint("Set both options, the reader of this format is '%s'.", format_reader)));
-		}
-	}
+	pgduckdb::ForeignTableReader(location, format, reader);
 }
 
 static Datum

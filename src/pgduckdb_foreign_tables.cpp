@@ -174,6 +174,24 @@ IsValidReaderOptionName(const char *name) {
 	return true;
 }
 
+bool
+IsSupportedReader(const char *reader) {
+	return strcmp(reader, "read_parquet") == 0 || strcmp(reader, "read_csv") == 0 || strcmp(reader, "read_json") == 0;
+}
+
+/* Returns the DuckDB table function that reads files of the given format, or nullptr if we don't support it. */
+const char *
+ReaderForFormat(const char *format) {
+	if (pg_strcasecmp(format, "parquet") == 0) {
+		return "read_parquet";
+	} else if (pg_strcasecmp(format, "csv") == 0) {
+		return "read_csv";
+	} else if (pg_strcasecmp(format, "json") == 0) {
+		return "read_json";
+	}
+	return nullptr;
+}
+
 /* Appends the "options" of a foreign table as named parameters of a DuckDB table function. */
 void
 AppendReaderOptions(StringInfo buf, const char *options) {
@@ -239,21 +257,46 @@ pgduckdb_is_foreign_relation(Oid relation_oid) {
 	return strcmp(server->servername, DUCKDB_FOREIGN_SERVER_NAME) == 0;
 }
 
-bool
-IsSupportedForeignTableReader(const char *reader) {
-	return strcmp(reader, "read_parquet") == 0 || strcmp(reader, "read_csv") == 0 || strcmp(reader, "read_json") == 0;
-}
-
 const char *
-ForeignTableReaderForFormat(const char *format) {
-	if (format == nullptr || pg_strcasecmp(format, "parquet") == 0) {
-		return "read_parquet";
-	} else if (pg_strcasecmp(format, "csv") == 0) {
-		return "read_csv";
-	} else if (pg_strcasecmp(format, "json") == 0) {
-		return "read_json";
+ForeignTableReader(const char *location, const char *format, const char *reader) {
+	if (location == nullptr || *location == '\0') {
+		ereport(ERROR, (errcode(ERRCODE_FDW_OPTION_NAME_NOT_FOUND),
+		                errmsg("Missing required option 'location' for duckdb foreign table")));
 	}
-	return nullptr;
+
+	const char *format_reader = nullptr;
+	if (format != nullptr) {
+		format_reader = ReaderForFormat(format);
+		if (format_reader == nullptr) {
+			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			                errmsg("Unsupported format '%s' for duckdb foreign table", format),
+			                errhint("Supported formats are parquet, csv, and json.")));
+		}
+	}
+
+	if (reader != nullptr) {
+		/*
+		 * The reader is used as is in the queries that we send to DuckDB, so
+		 * it can only be one of the table functions that we support. It also
+		 * has to be the one that reads the format, otherwise changing only
+		 * one of the two with ALTER FOREIGN TABLE would silently keep reading
+		 * the old way.
+		 */
+		if (!IsSupportedReader(reader)) {
+			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			                errmsg("Unsupported reader '%s' for duckdb foreign table", reader),
+			                errhint("Supported readers are read_parquet, read_csv, and read_json.")));
+		}
+
+		if (format_reader != nullptr && strcmp(reader, format_reader) != 0) {
+			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			                errmsg("Reader '%s' does not read format '%s'", reader, format),
+			                errhint("Set both options, the reader of this format is '%s'.", format_reader)));
+		}
+		return reader;
+	}
+
+	return format_reader != nullptr ? format_reader : "read_parquet";
 }
 
 void
@@ -296,20 +339,7 @@ ForeignTableFunctionCall(Oid relation_oid) {
 		}
 	}
 
-	if (reader == nullptr) {
-		reader = ForeignTableReaderForFormat(format);
-	}
-
-	/*
-	 * The reader ends up in the query as is, so only use the ones we know. The
-	 * FDW validator checks this already when the options are set.
-	 */
-	if (location == nullptr || reader == nullptr || !IsSupportedForeignTableReader(reader)) {
-		ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
-		                errmsg("DuckDB foreign table \"%s\" does not have a valid location and reader",
-		                       get_rel_name(relation_oid))));
-	}
-
+	reader = ForeignTableReader(location, format, reader);
 	return BuildForeignTableFunctionCall(reader, location, options);
 }
 

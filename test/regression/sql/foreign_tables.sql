@@ -193,6 +193,32 @@ WHERE attrelid = 'ft_nested_options'::regclass AND attnum > 0 ORDER BY attnum;
 SELECT kind, count(*), max(sepal_length) FROM ft_nested_options GROUP BY kind ORDER BY kind;
 DROP FOREIGN TABLE ft_nested_options;
 
+-- pg_dump writes the options as they are stored, so with the reader
+CREATE FOREIGN TABLE ft_dumped ("sepal.length" double precision, variety text)
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.csv',
+    reader   'read_csv',
+    format   'csv',
+    options  '{"header": true}'
+  );
+SELECT ftoptions FROM pg_foreign_table WHERE ftrelid = 'ft_dumped'::regclass;
+SELECT count(*), max("sepal.length") FROM ft_dumped;
+DROP FOREIGN TABLE ft_dumped;
+CREATE FOREIGN TABLE ft_dumped ()
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/table.json',
+    reader   'read_json'
+  );
+SELECT ftoptions FROM pg_foreign_table WHERE ftrelid = 'ft_dumped'::regclass;
+SELECT count(*) FROM ft_dumped;
+DROP FOREIGN TABLE ft_dumped;
+CREATE FOREIGN TABLE ft_dumped () SERVER duckdb OPTIONS (location '../../data/iris.csv', reader 'read_csv', format 'json');
+CREATE FOREIGN TABLE ft_dumped () SERVER duckdb OPTIONS (location '../../data/iris.csv', reader 'read_text');
+CREATE FOREIGN TABLE ft_dumped () SERVER duckdb OPTIONS (location '../../data/iris.csv', reader 'read_csv', reader 'read_csv');
+CREATE FOREIGN TABLE ft_dumped () SERVER duckdb OPTIONS (format 'csv');
+
 -- Foreign tables are read-only
 INSERT INTO ft_inline VALUES (1, 2, 3, 4, 'x');
 UPDATE ft_inline SET variety = 'x';

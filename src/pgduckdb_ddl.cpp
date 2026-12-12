@@ -843,31 +843,19 @@ DuckdbHandleCreateForeignTableStmt(CreateForeignTableStmt *stmt) {
 		         errmsg("DuckDB foreign tables do not support inheritance, partitions, constraints, or typed tables")));
 	}
 
+	/*
+	 * The reader is not meant to be set by users, but it's one of the options
+	 * that we store, so pg_dump puts it in the statements that it writes.
+	 */
 	char *location = pgduckdb::TakeForeignTableOption(&stmt->options, "location");
 	char *format = pgduckdb::TakeForeignTableOption(&stmt->options, "format");
 	char *options = pgduckdb::TakeForeignTableOption(&stmt->options, "options");
-
-	if (location == nullptr) {
-		ereport(ERROR, (errcode(ERRCODE_INVALID_TABLE_DEFINITION),
-		                errmsg("location option is required for DuckDB foreign tables")));
-	}
-	if (location[0] == '\0') {
-		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("location cannot be empty")));
-	}
+	const char *reader = pgduckdb::TakeForeignTableOption(&stmt->options, "reader");
 
 	if (format != nullptr) {
-		if (format[0] == '\0') {
-			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("format cannot be empty")));
-		}
 		format = asc_tolower(format, strlen(format));
 	}
-
-	const char *reader = pgduckdb::ForeignTableReaderForFormat(format);
-	if (reader == nullptr) {
-		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-		                errmsg("Unsupported format '%s' for duckdb foreign table", format),
-		                errhint("Supported formats are parquet, csv, and json.")));
-	}
+	reader = pgduckdb::ForeignTableReader(location, format, reader);
 
 	if (stmt->base.tableElts == NIL) {
 		char *function_call = pgduckdb::BuildForeignTableFunctionCall(reader, location, options);

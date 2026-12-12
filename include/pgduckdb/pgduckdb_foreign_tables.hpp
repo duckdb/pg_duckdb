@@ -12,14 +12,13 @@ const char *ForeignTableServerName();
 /* Returns true if the relation is a foreign table of the "duckdb" foreign server. */
 bool pgduckdb_is_foreign_relation(Oid relation_oid);
 
-/* Returns true if the DuckDB table function can be used as the reader of a foreign table. */
-bool IsSupportedForeignTableReader(const char *reader);
-
 /*
- * Returns the DuckDB table function that reads files of the given format, or
- * nullptr if the format is not supported. Without a format it's read_parquet.
+ * Checks the "location", "format" and "reader" options of a foreign table and
+ * returns the DuckDB table function that reads it. Only the location is
+ * required, the others are nullptr when they are not set. Raises an error if
+ * the options are not valid.
  */
-const char *ForeignTableReaderForFormat(const char *format);
+const char *ForeignTableReader(const char *location, const char *format, const char *reader);
 
 /*
  * Raises an error if the "options" of a foreign table are not a JSON object
