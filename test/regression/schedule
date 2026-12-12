@@ -43,6 +43,7 @@ test: issue_1102
 test: issue_1157
 test: json_exists_duckdb
 test: json_functions_duckdb
+test: pg_dump_cast_names
 test: materialized_view
 test: non_superuser
 test: postgres_insert_select

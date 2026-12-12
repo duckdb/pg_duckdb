@@ -149,7 +149,7 @@ SELECT public.json_valid('{"name": "John", "age": 30, "skills": ["SQL", "Python"
 -- true (since the JSON is well-formed)
 
 -- Test 2: Invalid JSON
-SELECT public.json_valid('{"name": "John", "age": 30, "skills": ["SQL", "Python"'::duckdb.json) AS is_valid;
+SELECT public.json_valid('{"name": "John", "age": 30, "skills": ["SQL", "Python"'::duckdb.any_json) AS is_valid;
 
 -- Expected Output:
 -- false
