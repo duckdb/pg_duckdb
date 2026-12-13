@@ -516,12 +516,33 @@ IsMotherDuckTable(Relation relation) {
 bool
 IsDuckdbExecutionAllowed() {
 	Assert(cache.valid);
+	if (!cache.installed) {
+		/* The role is only looked up when the extension is installed */
+		return false;
+	}
 	Assert(cache.postgres_role_oid != InvalidOid);
 	return has_privs_of_role(GetUserId(), cache.postgres_role_oid);
 }
 
 void
 RequireDuckdbExecution() {
+	/*
+	 * The C functions of the library can be called in a database that does
+	 * not have the extension, when a function is created for them by hand:
+	 *
+	 * CREATE PROCEDURE recycle_ddb() LANGUAGE c AS 'pg_duckdb', 'pgduckdb_recycle_ddb';
+	 *
+	 * The hooks do nothing then, and DuckDB can't be used either, as it needs
+	 * the catalog objects of the extension. This also refreshes the cache when
+	 * it was invalidated since the hooks of the current statement checked it.
+	 */
+	if (!pgduckdb::IsExtensionRegistered()) {
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+		                errmsg("DuckDB execution is not available because the pg_duckdb extension is not installed "
+		                       "in this database"),
+		                errhint("Run \"CREATE EXTENSION pg_duckdb\" first.")));
+	}
+
 	if (!pgduckdb::IsDuckdbExecutionAllowed()) {
 		elog(ERROR, "DuckDB execution is not allowed because you have not been granted the duckdb.postgres_role");
 	}
