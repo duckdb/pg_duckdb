@@ -81,7 +81,9 @@ def test_text_join_filter_collation(cur: Cursor, column_type):
     )
 
 
-@pytest.mark.parametrize("collation", ["C", "POSIX"])
+# The schema of a test has the name of the test, and it only gets into the
+# search_path when that name is in lower case.
+@pytest.mark.parametrize("collation", ["C", "POSIX"], ids=["c", "posix"])
 def test_text_join_filter_byte_ordered_column(cur: Cursor, collation):
     """The bounds of a join keep the collation of a byte ordered column
 
