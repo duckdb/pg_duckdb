@@ -90,3 +90,4 @@ test: cursor_postgres_scan
 test: foreign_tables
 test: async_threads
 test: functions_without_extension
+test: cached_utility_statements
