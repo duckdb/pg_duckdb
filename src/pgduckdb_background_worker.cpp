@@ -295,8 +295,12 @@ force_motherduck_sync(PG_FUNCTION_ARGS) {
 	 * throughout this function, and the GetConnect its cached connection its
 	 * lifecycle would be linked to those postgres transactions, which we
 	 * don't want.
+	 *
+	 * CreateConnection is called as the static function that it is, so that
+	 * it checks that DuckDB execution is allowed before it creates the DuckDB
+	 * instance.
 	 */
-	auto connection = pgduckdb::DuckDBManager::Get().CreateConnection();
+	auto connection = pgduckdb::DuckDBManager::CreateConnection();
 	SPI_connect_ext(SPI_OPT_NONATOMIC);
 	PG_TRY();
 	{

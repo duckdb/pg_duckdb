@@ -199,6 +199,40 @@ def test_copy_to_stdout_shadowed_table(cur: Cursor, default_db_name):
         assert list(copy.rows()) == [("100", "Postgres")]
 
 
+def test_copy_cached_statement(cur: Cursor, tmp_path: Path):
+    """A COPY statement from a cached plan can be executed again
+
+    That's the case for a prepared statement and for a statement in PL/pgSQL.
+    Postgres can copy neither a DuckDB table nor a DuckDB foreign table to a
+    file, so such a COPY is changed into a COPY of a query. That change should
+    not be visible to the next execution.
+    """
+    csv_path = tmp_path / "test_copy.csv"
+    parquet_path = tmp_path / "test_copy.parquet"
+
+    cur.sql("CREATE TEMP TABLE duck_table (id INT, name TEXT) USING duckdb")
+    cur.sql("INSERT INTO duck_table VALUES (1, 'Alice'), (2, 'Bob')")
+    cur.sql(f"COPY duck_table TO '{parquet_path}'")
+    cur.sql(
+        f"CREATE FOREIGN TABLE foreign_table () SERVER duckdb OPTIONS (location '{parquet_path}')"
+    )
+
+    for force_execution in ["false", "true"]:
+        cur.sql(f"SET duckdb.force_execution = {force_execution}")
+        for table in ["duck_table", "foreign_table"]:
+            copy_query = f"COPY {table} TO '{csv_path}'"
+
+            for _ in range(3):
+                csv_path.unlink(missing_ok=True)
+                cur.execute(copy_query, prepare=True)
+                assert cur.statusmessage == "COPY 2"
+                assert "Alice" in csv_path.read_text()
+
+            csv_path.unlink()
+            cur.sql(f"DO $$ BEGIN FOR i IN 1..3 LOOP {copy_query}; END LOOP; END $$")
+            assert "Alice" in csv_path.read_text()
+
+
 def test_copy_from_local(cur: Cursor, tmp_path: Path):
     cur.sql("CREATE TEMP TABLE pg_table (id INT, name TEXT)")
     cur.sql("INSERT INTO pg_table (id, name) VALUES (1, 'Alice'), (2, 'Bob')")

@@ -28,7 +28,7 @@ struct PostgresScanGlobalState : public duckdb::GlobalTableFunctionState {
 
 private:
 	std::optional<duckdb::string> ExtractQueryFilters(const duckdb::Expression &expr, const char *column_name,
-	                                                  bool is_inside_optional_filter);
+	                                                  bool is_byte_ordered_column, bool is_inside_optional_filter);
 	PostgresScanGlobalState(const PostgresScanGlobalState &) = delete;
 	PostgresScanGlobalState &operator=(const PostgresScanGlobalState &) = delete;
 
