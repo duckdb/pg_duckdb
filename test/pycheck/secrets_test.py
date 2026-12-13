@@ -272,6 +272,44 @@ def test_do_block_quoted_as_string_is_redacted(pg: Postgres):
     assert "STATEMENT:  SELECT 'my secret', 1/0" in logs
 
 
+def test_string_at_statement_start(pg: Postgres):
+    """The redaction used to read past the end of its empty "previous token"
+    for a string that starts a statement, which ASan reports (#1179)"""
+    mapping = f"ALTER USER MAPPING FOR CURRENT_USER SERVER no_such_server OPTIONS (SET secret '{SECRET_MARKER}')"
+    with pg.log_path.open() as log:
+        log.seek(0, os.SEEK_END)
+        with pg.cur() as cur:
+            # Such strings are no code, so they are kept
+            for statement in [
+                "'secret';",
+                "'my secret'",
+                "/* comment */ 'my secret' 'token'",
+                "SELECT 1; 'my secret'",
+                # The same for a name that is shorter than the names it is
+                # compared with, at the end of the statement
+                "SELECT 'my secret', f(",
+            ]:
+                with pytest.raises(psycopg.errors.SyntaxError):
+                    cur.sql(statement)
+                assert cur.sql("SELECT 1") == 1
+            # The code after them is still redacted
+            with pytest.raises(psycopg.errors.SyntaxError):
+                cur.sql(f"'my secret' {mapping}")
+            with pytest.raises(psycopg.errors.SyntaxError):
+                cur.sql(f"SELECT 1; 'my secret' {mapping}")
+            assert cur.sql("SELECT 1") == 1
+        logs = log.read()
+
+    assert_no_secrets(logs)
+    assert "STATEMENT:  'secret';\n" in logs
+    assert "STATEMENT:  'my secret'\n" in logs
+    assert "STATEMENT:  /* comment */ 'my secret' 'token'\n" in logs
+    assert "STATEMENT:  SELECT 1; 'my secret'\n" in logs
+    assert "STATEMENT:  SELECT 'my secret', f(\n" in logs
+    assert "STATEMENT:  'my secret' ALTER USER MAPPING" + REDACTED in logs
+    assert "STATEMENT:  SELECT 1; 'my secret' ALTER USER MAPPING" + REDACTED in logs
+
+
 def test_code_in_strings_is_redacted(pg: Postgres):
     pg.create_user("secret_user")
     mapping = f"ALTER USER MAPPING FOR CURRENT_USER SERVER no_such_server OPTIONS (SET secret '{SECRET_MARKER}')"
