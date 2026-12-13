@@ -57,9 +57,16 @@ FindHint(const char *begin, const char *end) {
 /* Whether the token starts with the word, ignoring case */
 bool
 IsWord(const char *token, const char *lowercase_word) {
+	/*
+	 * The token is the rest of the text, or the empty string before the first
+	 * token, so it can be shorter than the word. The character after the word
+	 * only exists when the token starts with the word.
+	 */
+	if (!StartsWithIgnoringCase(token, lowercase_word)) {
+		return false;
+	}
 	char next = token[strlen(lowercase_word)];
-	return StartsWithIgnoringCase(token, lowercase_word) && !duckdb::StringUtil::CharacterIsAlphaNumeric(next) &&
-	       next != '_';
+	return !duckdb::StringUtil::CharacterIsAlphaNumeric(next) && next != '_';
 }
 
 using TokenType = duckdb::SimplifiedTokenType;
