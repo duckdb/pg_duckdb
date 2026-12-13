@@ -38,7 +38,8 @@ UnsupportedExpression(const char *reason, const duckdb::Expression &expr) {
 	return std::nullopt;
 }
 
-std::optional<duckdb::string> ExpressionToString(const duckdb::Expression &expr, const duckdb::string &column_name);
+std::optional<duckdb::string> ExpressionToString(const duckdb::Expression &expr, const duckdb::string &column_name,
+                                                 bool byte_order);
 
 duckdb::string
 FilterJoin(duckdb::vector<duckdb::string> &filters, duckdb::string &&delimiter) {
@@ -79,7 +80,7 @@ FuncArgToLikeString(const duckdb::string &func_name, const duckdb::Expression &e
 
 std::optional<duckdb::string>
 FuncToLikeString(const duckdb::string &func_name, const duckdb::BoundFunctionExpression &func_expr,
-                 const duckdb::string &column_name) {
+                 const duckdb::string &column_name, bool byte_order) {
 	auto &children = func_expr.GetChildren();
 	if (children.size() < 2 || children.size() > 3) {
 		return UnsupportedExpression("function arg count", func_expr);
@@ -92,13 +93,13 @@ FuncToLikeString(const duckdb::string &func_name, const duckdb::BoundFunctionExp
 		return UnsupportedExpression("type for haystack", haystack);
 	}
 
-	auto haystack_str = ExpressionToString(haystack, column_name);
+	auto haystack_str = ExpressionToString(haystack, column_name, byte_order);
 	if (!haystack_str) {
 		return UnsupportedExpression("haystack expression", haystack);
 	}
 
 	auto needle_str = func_name == "like_escape" || func_name == "ilike_escape"
-	                      ? ExpressionToString(needle, column_name)
+	                      ? ExpressionToString(needle, column_name, byte_order)
 	                      : FuncArgToLikeString(func_name, needle);
 	if (!needle_str) {
 		return UnsupportedExpression("needle expression", needle);
@@ -117,7 +118,7 @@ FuncToLikeString(const duckdb::string &func_name, const duckdb::BoundFunctionExp
 	if (children.size() == 3) {
 		// If there's a third argument, it should be the escape character
 		auto &escape_char = *children[2];
-		auto escape_str = ExpressionToString(escape_char, column_name);
+		auto escape_str = ExpressionToString(escape_char, column_name, byte_order);
 		if (!escape_str) {
 			return UnsupportedExpression("escape character expression", escape_char);
 		} else if (*escape_str != "'\\'") {
@@ -127,12 +128,36 @@ FuncToLikeString(const duckdb::string &func_name, const duckdb::BoundFunctionExp
 	return oss.str(); // Return the complete LIKE expression as a string
 }
 
+/*
+ * DuckDB compares strings by their bytes, Postgres uses the collation of the column. That's fine for a filter that
+ * DuckDB leaves to us: the query then gives the result that it has in Postgres. An optional filter is different.
+ * DuckDB makes it itself, e.g. from the smallest and the largest key of a join, and still checks the rows that we
+ * return. Such a filter has to keep every row that DuckDB keeps, so its strings have to be compared in byte order
+ * too. Otherwise bounds like 'Z0' and 'a9', which are the other way around in most collations, remove all rows.
+ *
+ * Returns the operand to use in a comparison of an optional filter (byte_order). Checking for equality needs no
+ * change: it gives the same result in every deterministic collation, a nondeterministic one only finds more rows,
+ * and with the collation of the column Postgres can use an index.
+ */
+duckdb::string
+ByteOrderedOperand(const duckdb::Expression &operand, const duckdb::string &operand_str, bool byte_order) {
+	auto &type = operand.GetReturnType();
+	if (!byte_order || type.id() != duckdb::LogicalTypeId::VARCHAR || type.IsJSONType()) {
+		return operand_str;
+	}
+	return operand_str + " COLLATE \"C\"";
+}
+
+/*
+ * Returns the filter as Postgres SQL, or nothing if we cannot write it as such. With byte_order the strings are
+ * compared in byte order, see ByteOrderedOperand.
+ */
 std::optional<duckdb::string>
-ExpressionToString(const duckdb::Expression &expr, const duckdb::string &column_name) {
+ExpressionToString(const duckdb::Expression &expr, const duckdb::string &column_name, bool byte_order) {
 	switch (expr.GetExpressionType()) {
 	case duckdb::ExpressionType::OPERATOR_NOT: {
 		auto &not_expr = expr.Cast<duckdb::BoundOperatorExpression>();
-		auto arg_str = ExpressionToString(*not_expr.GetChildren()[0], column_name);
+		auto arg_str = ExpressionToString(*not_expr.GetChildren()[0], column_name, byte_order);
 		if (!arg_str) {
 			return UnsupportedExpression("child expression in", expr);
 		}
@@ -142,7 +167,7 @@ ExpressionToString(const duckdb::Expression &expr, const duckdb::string &column_
 	case duckdb::ExpressionType::OPERATOR_IS_NULL:
 	case duckdb::ExpressionType::OPERATOR_IS_NOT_NULL: {
 		auto &is_null_expr = expr.Cast<duckdb::BoundOperatorExpression>();
-		auto arg_str = ExpressionToString(*is_null_expr.GetChildren()[0], column_name);
+		auto arg_str = ExpressionToString(*is_null_expr.GetChildren()[0], column_name, byte_order);
 		if (!arg_str) {
 			return UnsupportedExpression("child expression in", expr);
 		}
@@ -154,13 +179,13 @@ ExpressionToString(const duckdb::Expression &expr, const duckdb::string &column_
 	case duckdb::ExpressionType::COMPARE_IN:
 	case duckdb::ExpressionType::COMPARE_NOT_IN: {
 		auto &children = expr.Cast<duckdb::BoundOperatorExpression>().GetChildren();
-		auto arg_str = ExpressionToString(*children[0], column_name);
+		auto arg_str = ExpressionToString(*children[0], column_name, byte_order);
 		if (!arg_str) {
 			return UnsupportedExpression("child expression in", expr);
 		}
 		duckdb::vector<duckdb::string> values;
 		for (idx_t i = 1; i < children.size(); i++) {
-			auto value_str = ExpressionToString(*children[i], column_name);
+			auto value_str = ExpressionToString(*children[i], column_name, byte_order);
 			if (!value_str) {
 				return UnsupportedExpression("child expression in", expr);
 			}
@@ -179,10 +204,17 @@ ExpressionToString(const duckdb::Expression &expr, const duckdb::string &column_
 	case duckdb::ExpressionType::COMPARE_DISTINCT_FROM:
 	case duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM: {
 		auto &comp_expr = expr.Cast<duckdb::BoundFunctionExpression>();
-		auto arg0_str = ExpressionToString(duckdb::BoundComparisonExpression::Left(comp_expr), column_name);
-		auto arg1_str = ExpressionToString(duckdb::BoundComparisonExpression::Right(comp_expr), column_name);
+		auto &arg0 = duckdb::BoundComparisonExpression::Left(comp_expr);
+		auto arg0_str = ExpressionToString(arg0, column_name, byte_order);
+		auto arg1_str =
+		    ExpressionToString(duckdb::BoundComparisonExpression::Right(comp_expr), column_name, byte_order);
 		if (!arg0_str || !arg1_str) {
 			return UnsupportedExpression("child expression in", expr);
+		}
+		bool is_equality = expr.GetExpressionType() == duckdb::ExpressionType::COMPARE_EQUAL ||
+		                   expr.GetExpressionType() == duckdb::ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+		if (!is_equality) {
+			arg0_str = ByteOrderedOperand(arg0, *arg0_str, byte_order);
 		}
 		return "(" + *arg0_str + " " + duckdb::ExpressionTypeToOperator(expr.GetExpressionType()) + " " + *arg1_str +
 		       ")";
@@ -190,12 +222,16 @@ ExpressionToString(const duckdb::Expression &expr, const duckdb::string &column_
 
 	case duckdb::ExpressionType::COMPARE_BETWEEN: {
 		auto &between_expr = expr.Cast<duckdb::BoundFunctionExpression>();
-		auto input_str = ExpressionToString(duckdb::BoundBetweenExpression::Input(between_expr), column_name);
-		auto lower_str = ExpressionToString(duckdb::BoundBetweenExpression::LowerBound(between_expr), column_name);
-		auto upper_str = ExpressionToString(duckdb::BoundBetweenExpression::UpperBound(between_expr), column_name);
+		auto &input = duckdb::BoundBetweenExpression::Input(between_expr);
+		auto input_str = ExpressionToString(input, column_name, byte_order);
+		auto lower_str =
+		    ExpressionToString(duckdb::BoundBetweenExpression::LowerBound(between_expr), column_name, byte_order);
+		auto upper_str =
+		    ExpressionToString(duckdb::BoundBetweenExpression::UpperBound(between_expr), column_name, byte_order);
 		if (!input_str || !lower_str || !upper_str) {
 			return UnsupportedExpression("child expression in", expr);
 		}
+		input_str = ByteOrderedOperand(input, *input_str, byte_order);
 
 		auto lower_comp = duckdb::BoundBetweenExpression::LowerComparisonType(between_expr);
 		auto upper_comp = duckdb::BoundBetweenExpression::UpperComparisonType(between_expr);
@@ -210,7 +246,7 @@ ExpressionToString(const duckdb::Expression &expr, const duckdb::string &column_
 		std::string query_filters;
 
 		for (auto &child : comp_expr.GetChildren()) {
-			auto child_str = ExpressionToString(*child, column_name);
+			auto child_str = ExpressionToString(*child, column_name, byte_order);
 			if (!child_str) {
 				return UnsupportedExpression("child expression in", expr);
 			}
@@ -228,13 +264,13 @@ ExpressionToString(const duckdb::Expression &expr, const duckdb::string &column_
 		auto &children = func_expr.GetChildren();
 		if (func_name == "contains" || func_name == "suffix" || func_name == "prefix" || func_name == "like_escape" ||
 		    func_name == "ilike_escape") {
-			return FuncToLikeString(func_name, func_expr, column_name);
+			return FuncToLikeString(func_name, func_expr, column_name, byte_order);
 		}
 
 		if (func_name == "lower" || func_name == "upper") {
 			// For lower and upper functions, we can just return the column name
 			// with the function applied, as Postgres will handle it correctly.
-			auto child_str = ExpressionToString(*children[0], column_name);
+			auto child_str = ExpressionToString(*children[0], column_name, byte_order);
 			if (!child_str) {
 				return UnsupportedExpression("child expression in", expr);
 			}
@@ -246,8 +282,8 @@ ExpressionToString(const duckdb::Expression &expr, const duckdb::string &column_
 			if (haystack.GetReturnType() != duckdb::LogicalTypeId::VARCHAR) {
 				return UnsupportedExpression("type for haystack", expr);
 			}
-			auto child_str0 = ExpressionToString(*children[0], column_name);
-			auto child_str1 = ExpressionToString(*children[1], column_name);
+			auto child_str0 = ExpressionToString(*children[0], column_name, byte_order);
+			auto child_str1 = ExpressionToString(*children[1], column_name, byte_order);
 			if (!child_str0 || !child_str1) {
 				return UnsupportedExpression("child expression in", expr);
 			}
@@ -308,7 +344,7 @@ PostgresScanGlobalState::ExtractQueryFilters(const duckdb::Expression &expr, con
 		return "(" + FilterJoin(child_filters, " AND ") + ")";
 	}
 
-	auto filter = ExpressionToString(expr, column_name);
+	auto filter = ExpressionToString(expr, column_name, is_inside_optional_filter);
 	if (!filter && !is_inside_optional_filter) {
 		throw duckdb::Exception(duckdb::ExceptionType::EXECUTOR, "Invalid Filter: " + expr.ToString());
 	}
@@ -508,7 +544,7 @@ PostgresScanFunctionData::~PostgresScanFunctionData() {
 
 static bool
 PostgresScanPushdownExpression(duckdb::ClientContext &, const duckdb::LogicalGet &, duckdb::Expression &expr) {
-	return ExpressionToString(expr, "dummy") != std::nullopt;
+	return ExpressionToString(expr, "dummy", false) != std::nullopt;
 }
 
 PostgresScanTableFunction::PostgresScanTableFunction()
