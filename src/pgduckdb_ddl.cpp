@@ -308,6 +308,14 @@ GetDuckdbViewExprFromQuery(Query *query) {
  */
 static bool ctas_skip_data = false;
 
+/*
+ * The number of rows that CREATE TABLE AS inserted into a DuckDB table, or -1
+ * if the statement that's currently being executed did not insert any. Postgres
+ * does not run the query for a DuckDB table, so it also does not report the
+ * rows. We need to do that ourselves in the utility hook.
+ */
+static int64 ctas_inserted_rows = -1;
+
 static ProcessUtility_hook_type prev_process_utility_hook = NULL;
 
 /*
@@ -1362,6 +1370,19 @@ static void
 DuckdbUtilityHook_Cpp(PlannedStmt *pstmt, const char *query_string, bool read_only_tree, ProcessUtilityContext context,
                       ParamListInfo params, struct QueryEnvironment *query_env, DestReceiver *dest,
                       QueryCompletion *qc) {
+	/*
+	 * The statement of a cached plan is executed again later, e.g. when it's
+	 * part of a PL/pgSQL function or a prepared statement, so it has to stay
+	 * as it is. We change the statement in several places though, like when
+	 * COPY of a DuckDB table is turned into COPY of a query. So we work on a
+	 * copy, in the same way as standard_ProcessUtility does. It does not make
+	 * another copy, because we tell it that the tree is not read-only anymore.
+	 */
+	if (read_only_tree) {
+		pstmt = (PlannedStmt *)copyObjectImpl(pstmt);
+		read_only_tree = false;
+	}
+
 	Node *parsetree = pstmt->utilityStmt;
 	if (IsA(parsetree, CopyStmt)) {
 		/*
@@ -1396,7 +1417,22 @@ DuckdbUtilityHook_Cpp(PlannedStmt *pstmt, const char *query_string, bool read_on
 	pgduckdb::SetStatementTopLevel(context == PROCESS_UTILITY_TOPLEVEL);
 
 	bool needs_to_run_post = DuckdbHandleDDLPre(pstmt, query_string);
+	/*
+	 * Saved for the same reason as prev_top_level_ddl: this statement might be
+	 * executed by a CREATE TABLE AS that has inserted its rows already.
+	 */
+	int64 prev_ctas_inserted_rows = ctas_inserted_rows;
+	ctas_inserted_rows = -1;
 	prev_process_utility_hook(pstmt, query_string, read_only_tree, context, params, query_env, dest, qc);
+	if (ctas_inserted_rows >= 0 && qc) {
+		/*
+		 * We told Postgres to create the DuckDB table without data and
+		 * inserted the rows ourselves. Postgres reports the rows of a CREATE
+		 * TABLE AS with data as SELECT, and SPI expects that too.
+		 */
+		SetQueryCompletion(qc, CMDTAG_SELECT, ctas_inserted_rows);
+	}
+	ctas_inserted_rows = prev_ctas_inserted_rows;
 	if (needs_to_run_post) {
 		DuckdbHandleDDLPost(pstmt);
 	}
@@ -1701,7 +1737,9 @@ DECLARE_PG_FUNCTION(duckdb_create_table_trigger) {
 
 		std::string insert_string =
 		    std::string("INSERT INTO ") + pgduckdb_relation_name(relid) + " " + ctas_query_string;
-		pgduckdb::DuckDBQueryOrThrow(*connection, insert_string);
+		auto result = pgduckdb::DuckDBQueryOrThrow(*connection, insert_string);
+		auto chunk = result->Fetch();
+		ctas_inserted_rows = chunk && chunk->size() > 0 ? chunk->GetValue(0, 0).GetValue<int64_t>() : 0;
 	}
 
 	PG_RETURN_NULL();
