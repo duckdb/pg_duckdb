@@ -17,6 +17,8 @@ extern "C" {
 #include "commands/dbcommands.h"
 #include "commands/tablecmds.h"
 #include "datatype/timestamp.h"
+#include "executor/executor.h"
+#include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
 #include "lib/stringinfo.h"
@@ -25,6 +27,7 @@ extern "C" {
 #include "parser/parse_collate.h"
 #include "parser/parse_expr.h"
 #include "parser/parse_relation.h"
+#include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
@@ -41,6 +44,7 @@ extern "C" {
 }
 
 #include "pgduckdb/pgduckdb.h"
+#include "pgduckdb/pgduckdb_foreign_tables.hpp"
 #include "pgduckdb/pgduckdb_table_am.hpp"
 #include "pgduckdb/pgduckdb_duckdb.hpp"
 #include "pgduckdb/pgduckdb_metadata_cache.hpp"
@@ -749,6 +753,15 @@ pgduckdb_db_and_schema_string(const char *postgres_schema_name, const char *duck
  */
 char *
 pgduckdb_relation_name(Oid relation_oid) {
+	/*
+	 * DuckDB foreign tables don't exist in the DuckDB catalog. We read them
+	 * with a subquery that calls the DuckDB table function that they are
+	 * defined with.
+	 */
+	if (pgduckdb::pgduckdb_is_foreign_relation(relation_oid)) {
+		return pgduckdb::ForeignTableSubquery(relation_oid);
+	}
+
 	HeapTuple tp = SearchSysCache1(RELOID, ObjectIdGetDatum(relation_oid));
 	if (!HeapTupleIsValid(tp))
 		elog(ERROR, "cache lookup failed for relation %u", relation_oid);
@@ -764,6 +777,95 @@ pgduckdb_relation_name(Oid relation_oid) {
 	ReleaseSysCache(tp);
 
 	return result;
+}
+
+/*
+ * Postgres checks the privileges of the tables of a query when it starts to
+ * execute the plan. The plan of a DuckDB query does not have the tables of the
+ * query in it, so that check never sees them. For a Postgres table that's fine,
+ * because DuckDB reads it with a Postgres query of its own, which is checked.
+ * A DuckDB foreign table is read by DuckDB alone, so we check it here, the same
+ * way as Postgres does: with the privileges and the user that the parser and
+ * the rewriter recorded for the range table entry, which is the owner of the
+ * view for a table that is read through a view.
+ */
+static void
+CheckForeignTablePrivileges(Query *query, RangeTblEntry *rte) {
+#if PG_VERSION_NUM >= 160000
+	if (rte->perminfoindex == 0) {
+		return;
+	}
+	bool allowed = ExecCheckOneRelPerms(getRTEPermissionInfo(query->rteperminfos, rte));
+#else
+	(void)query;
+	bool allowed = ExecCheckRTEPerms(rte);
+#endif
+	if (!allowed) {
+		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_FOREIGN_TABLE, get_rel_name(rte->relid));
+	}
+}
+
+/*
+ * Prepares the DuckDB foreign tables of a query for being deparsed, see
+ * pgduckdb_relation_name for how that is done. This is called for every query
+ * that is sent to DuckDB, before planning and again when the execution starts.
+ *
+ * The privileges of the tables are checked.
+ *
+ * Locking the rows of a foreign table is refused. DuckDB has no FOR UPDATE
+ * and FOR SHARE clauses, so the query would fail there with a syntax error.
+ *
+ * A foreign table is deparsed as a subquery, which needs an alias, and columns
+ * that are qualified with the name of the table can only be resolved if that
+ * alias is the name of the table. Postgres only prints an alias for a table if
+ * the RTE has one, so we give every RTE of a DuckDB foreign table that lacks
+ * an alias one that matches its name. For Postgres that's the same query.
+ *
+ * Postgres prints ONLY in front of a table that is read without its children.
+ * A DuckDB foreign table cannot have children and DuckDB does not know the
+ * keyword, so we mark the table as read with its children.
+ */
+static bool
+PrepareForeignTables(Node *node, void *context) {
+	if (node == NULL) {
+		return false;
+	}
+
+	if (IsA(node, Query)) {
+		Query *query = (Query *)node;
+		foreach_node(RowMarkClause, row_mark, query->rowMarks) {
+			RangeTblEntry *rte = rt_fetch(row_mark->rti, query->rtable);
+			if (rte->rtekind == RTE_RELATION && pgduckdb::pgduckdb_is_foreign_relation(rte->relid)) {
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				                errmsg("cannot lock rows in DuckDB foreign table \"%s\"", get_rel_name(rte->relid))));
+			}
+		}
+
+		foreach_node(RangeTblEntry, rte, query->rtable) {
+			if (rte->rtekind != RTE_RELATION || !pgduckdb::pgduckdb_is_foreign_relation(rte->relid)) {
+				continue;
+			}
+
+			CheckForeignTablePrivileges(query, rte);
+
+			if (rte->alias == NULL) {
+				rte->alias = makeAlias(rte->eref->aliasname, NIL);
+			}
+			rte->inh = true;
+		}
+
+#if PG_VERSION_NUM >= 160000
+		return query_tree_walker(query, PrepareForeignTables, context, 0);
+#else
+		return query_tree_walker(query, (bool (*)())((void *)PrepareForeignTables), context, 0);
+#endif
+	}
+
+#if PG_VERSION_NUM >= 160000
+	return expression_tree_walker(node, PrepareForeignTables, context);
+#else
+	return expression_tree_walker(node, (bool (*)())((void *)PrepareForeignTables), context);
+#endif
 }
 
 /*
@@ -784,6 +886,7 @@ pgduckdb_relation_name(Oid relation_oid) {
 char *
 pgduckdb_get_querydef(Query *query) {
 	outermost_query = true;
+	PrepareForeignTables((Node *)query, NULL);
 	auto save_nestlevel = NewGUCNestLevel();
 	SetConfigOption("DateStyle", "ISO, YMD", PGC_USERSET, PGC_S_SESSION);
 	char *result = pgduckdb_pg_get_querydef_internal(query, false);

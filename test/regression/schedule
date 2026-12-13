@@ -85,3 +85,4 @@ test: order_by
 test: allowed_directories
 test: failed_initialization
 test: cursor_postgres_scan
+test: foreign_tables

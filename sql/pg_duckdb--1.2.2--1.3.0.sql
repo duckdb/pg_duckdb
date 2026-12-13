@@ -6,3 +6,11 @@
 -- assertions fails on any database that has pg_duckdb installed. The type gets
 -- a name of its own to avoid that. Its array type is renamed with it.
 ALTER TYPE duckdb.json RENAME TO any_json;
+
+-- Foreign server that DuckDB foreign tables are attached to:
+--   CREATE FOREIGN TABLE ... SERVER duckdb OPTIONS (location '...', format '...')
+CREATE SERVER duckdb
+TYPE 'foreign_table'
+FOREIGN DATA WRAPPER duckdb;
+
+GRANT USAGE ON FOREIGN SERVER duckdb TO public;

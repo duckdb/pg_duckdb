@@ -79,6 +79,14 @@ ORDER BY
     average_rating DESC;
 ```
 
+To give such a file a name and regular columns, so that queries don't need the location and the `r['...']` syntax, create a [foreign table](docs/foreign_tables.md) for it:
+
+```sql
+CREATE FOREIGN TABLE reviews () SERVER duckdb OPTIONS (location 's3://your-bucket/reviews.parquet');
+
+SELECT product_name, AVG(rating) AS average_rating FROM reviews GROUP BY product_name;
+```
+
 ### Combining PostgreSQL and DuckDB data
 
 You can easily join your PostgreSQL tables with external data from your data lake.
