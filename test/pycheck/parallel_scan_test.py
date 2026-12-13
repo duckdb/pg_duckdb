@@ -110,6 +110,107 @@ def test_parallel_worker_errors_in_many_scans(pg: Postgres):
         assert reader.sql(query) == num_tables * 2000
 
 
+@pytest.mark.timeout(240)
+def test_parallel_worker_error_while_leader_waits_for_lock(pg: Postgres):
+    """
+    Raise an error in the Postgres parallel worker of a scan while the backend
+    itself waits for a lock, for another scan of the same query.
+
+    Postgres raises the error of the worker in the backend while it waits for
+    the lock. pg_duckdb catches it, and the backend used to stay in the wait
+    queue of the lock. The next scan that waited for the same lock queued the
+    backend a second time. Then the backend crashed when lock_timeout ended
+    that wait, or never returned from the deadlock check, which blocked the
+    lock manager for all sessions.
+    """
+    pg.create_user("wait_reader", psycopg.sql.SQL("IN ROLE duckdb_group"))
+    pg.sql(
+        psycopg.sql.SQL("GRANT USAGE ON SCHEMA {} TO wait_reader").format(
+            psycopg.sql.Identifier(pg.sql("SELECT current_schema()"))
+        )
+    )
+    pg.sql("CREATE TABLE lockme (x int)")
+    pg.sql("INSERT INTO lockme VALUES (1)")
+    # The backend takes a lock in the policy function, for the scans that it runs itself. The parallel worker returns
+    # rows until it sees the backend wait for that lock, and then fails.
+    pg.sql("""
+        CREATE FUNCTION chk(id bigint) RETURNS boolean
+        LANGUAGE plpgsql STABLE PARALLEL SAFE SECURITY DEFINER
+        AS $$
+        DECLARE
+            leader_pid int := current_setting('test.leader_pid')::int;
+        BEGIN
+            IF pg_backend_pid() = leader_pid THEN
+                RETURN EXISTS (SELECT 1 FROM lockme);
+            END IF;
+            IF EXISTS (SELECT 1 FROM pg_locks WHERE pid = leader_pid AND NOT granted) THEN
+                RAISE EXCEPTION 'error in parallel worker';
+            END IF;
+            RETURN true;
+        END $$
+    """)
+    num_tables = 6
+    for i in range(num_tables):
+        pg.sql(
+            f"CREATE TABLE p{i} AS SELECT g::bigint AS id FROM generate_series(1, 6000) g"
+        )
+        pg.sql(f"ALTER TABLE p{i} ENABLE ROW LEVEL SECURITY")
+        pg.sql(f"CREATE POLICY r ON p{i} FOR SELECT USING (chk(id))")
+        pg.sql(f"GRANT SELECT ON p{i} TO wait_reader")
+    pg.sql("ANALYZE")
+    query = (
+        "SELECT count(*) FROM ("
+        + " UNION ALL ".join(f"SELECT id FROM p{i}" for i in range(num_tables))
+        + ") x"
+    )
+
+    with pg.cur() as locker, pg.cur() as reader, pg.cur() as killer:
+        reader.sql("SET ROLE wait_reader")
+        reader.sql("SET duckdb.force_execution = true")
+        # A single scan gets a parallel worker, the backend runs the others itself
+        reader.sql("SET max_parallel_workers = 1")
+        # Shorter than deadlock_timeout: without the fix the backend then crashes, instead of blocking the server
+        reader.sql("SET lock_timeout = '500ms'")
+        reader.sql(
+            "SELECT set_config('test.leader_pid', pg_backend_pid()::text, false)"
+        )
+        reader_pid = reader.sql("SELECT pg_backend_pid()")
+
+        # A hanging query ignores cancellation, so terminate it to fail the test instead of blocking the test run
+        hung = threading.Event()
+
+        def terminate_reader():
+            hung.set()
+            killer.sql("SELECT pg_terminate_backend(%s)", (reader_pid,))
+
+        locker.sql("BEGIN")
+        locker.sql("LOCK lockme IN ACCESS EXCLUSIVE MODE")
+        for _ in range(5):
+            watchdog = threading.Timer(60, terminate_reader)
+            watchdog.start()
+            try:
+                with pytest.raises(psycopg.Error) as exc_info:
+                    reader.sql(query)
+            finally:
+                watchdog.cancel()
+            assert not hung.is_set(), "the query hung"
+            # The error must come through pg_duckdb's error handling
+            assert "(PGDuckDB/" in str(exc_info.value)
+            assert any(
+                message in str(exc_info.value)
+                for message in (
+                    "error in parallel worker",
+                    "lost connection to parallel worker",
+                    "lock timeout",
+                )
+            )
+        locker.sql("COMMIT")
+
+        # The backend still works fine afterwards
+        assert reader.sql("SELECT pg_backend_pid()") == reader_pid
+        assert reader.sql(query) == num_tables * 6000
+
+
 def test_parallel_worker_error_after_limit(pg: Postgres):
     """
     Raise an error in the Postgres parallel worker of a scan after DuckDB
