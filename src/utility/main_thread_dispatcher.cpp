@@ -58,6 +58,12 @@ constexpr std::chrono::milliseconds ABORT_CHECK_INTERVAL(10);
 constexpr std::chrono::microseconds SPIN_DURATION(100);
 
 /*
+ * How long the main thread holds back queued work after work failed, unless DuckDB aborts the query before that. See
+ * HoldQueuedWork.
+ */
+constexpr std::chrono::milliseconds FAILED_WORK_GRACE(100);
+
+/*
  * An open scope. The context is kept here, so that threads that wait for the main thread never use the Scope
  * object, which may be gone if a Postgres error longjmped past its destructor (see Scope::Scope).
  */
@@ -85,7 +91,8 @@ constexpr size_t MAX_DEFERRED_LOGS = 1000;
 struct DispatcherState {
 	DispatcherState()
 	    : mutex(), work_done(), queue(), has_pending(false), scopes(), sleeping_waiters(0), transaction_generation(0),
-	      deferred_logs(), dropped_logs(0), has_deferred_logs(false), exiting(false) {
+	      deferred_logs(), dropped_logs(0), has_deferred_logs(false), exiting(false), work_failed(false),
+	      work_failed_at() {
 	}
 
 	std::mutex mutex;
@@ -105,6 +112,9 @@ struct DispatcherState {
 	std::atomic<bool> has_deferred_logs;
 	// Set when the backend starts to exit. Unlike proc_exit_inprogress, DuckDB threads can read it safely
 	std::atomic<bool> exiting;
+	// Whether queued work failed, and since when, see HoldQueuedWork. Only used by the main thread
+	bool work_failed;
+	std::chrono::steady_clock::time_point work_failed_at;
 };
 
 DispatcherState &
@@ -152,6 +162,47 @@ FailQueuedWork(DispatcherState &state) {
 	state.queue.clear();
 	state.has_pending = false;
 	state.work_done.notify_all();
+}
+
+/*
+ * Whether the main thread must not run queued work now, because work that it ran before failed. Must be called on the
+ * main thread.
+ *
+ * The exception of failed work is rethrown in the thread that queued it. There it normally fails the DuckDB task, and
+ * DuckDB aborts the query. But until then the main thread would run the work that other threads queued, for a query
+ * that failed already. That work can take long, e.g. when the scan of another Postgres table waits for a lock, and the
+ * query only reports its error once it is done.
+ *
+ * So queued work is held back after a failure, until DuckDB aborts the query. It is failed then: the threads that
+ * wait for it would give up too, but only at their next check, and the main thread could start their work before
+ * that. The work that is queued later for that query fails the same way.
+ *
+ * The exception of failed work can also be caught without failing the query, e.g. when a scan can't be cleaned up
+ * (see PostgresTableReader::CleanupIfNeeded). The query is never aborted then, so the hold ends after
+ * FAILED_WORK_GRACE. When aborting the query takes longer than that, the queued work runs like it did before.
+ */
+bool
+HoldQueuedWork(DispatcherState &state) {
+	if (!state.work_failed) {
+		return false;
+	}
+
+	// Only the main thread changes the scopes
+	std::vector<duckdb::ClientContext *> contexts;
+	for (auto &entry : state.scopes) {
+		contexts.push_back(entry.context);
+	}
+	if (QueryIsAborting(state, contexts)) {
+		std::lock_guard<std::mutex> lock(state.mutex);
+		FailQueuedWork(state);
+		return true;
+	}
+
+	if (std::chrono::steady_clock::now() - state.work_failed_at < FAILED_WORK_GRACE) {
+		return true;
+	}
+	state.work_failed = false;
+	return false;
 }
 
 /*
@@ -348,6 +399,9 @@ MainThreadDispatcher::ProcessPending() {
 	if (!state.has_pending.load(std::memory_order_acquire)) {
 		return;
 	}
+	if (HoldQueuedWork(state)) {
+		return;
+	}
 
 	std::unique_lock<std::mutex> lock(state.mutex);
 	while (!state.queue.empty()) {
@@ -358,11 +412,19 @@ MainThreadDispatcher::ProcessPending() {
 		lock.unlock();
 
 		RunWork(*work);
+		// The waiting thread destroys the work once it is done
+		bool failed = work->error != nullptr;
 
 		lock.lock();
 		work->done.store(true, std::memory_order_release);
 		if (state.sleeping_waiters > 0) {
 			state.work_done.notify_all();
+		}
+		if (failed) {
+			// The rest of the queue waits until it is known whether the query continues, see HoldQueuedWork
+			state.work_failed = true;
+			state.work_failed_at = std::chrono::steady_clock::now();
+			break;
 		}
 	}
 }
@@ -385,6 +447,10 @@ MainThreadDispatcher::Scope::Scope(duckdb::ClientContext &_context)
 		state.scopes.erase(stale, state.scopes.end());
 		if (stale_scopes > 0 && state.scopes.empty()) {
 			FailQueuedWork(state);
+		}
+		if (state.scopes.empty()) {
+			// Work that failed belonged to an earlier query
+			state.work_failed = false;
 		}
 		state.scopes.push_back(ScopeEntry {this, &context, state.transaction_generation});
 	}

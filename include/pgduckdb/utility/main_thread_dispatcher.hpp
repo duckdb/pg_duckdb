@@ -68,6 +68,9 @@ public:
 	/*
 	 * Runs all queued work. Must only be called on the main thread, while a Scope is open. This is cheap when nothing
 	 * is queued, so it can be called often.
+	 *
+	 * When work fails, the rest of the queue is left for a later call, and is not run at all if the failure aborts the
+	 * query.
 	 */
 	static void ProcessPending();
 
