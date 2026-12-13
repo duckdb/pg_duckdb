@@ -1,0 +1,115 @@
+-- The C functions of the library can be called in a database that does not
+-- have the extension, when functions are created for them by hand. They used
+-- to check the duckdb.postgres_role, which is only known when the extension
+-- is installed, and failed an assertion (#1180).
+DROP EXTENSION pg_duckdb CASCADE;
+-- The reproducer of the issue
+CREATE SCHEMA duckdb;
+CREATE PROCEDURE duckdb.recycle_ddb()
+    LANGUAGE c AS 'pg_duckdb', 'pgduckdb_recycle_ddb';
+CALL duckdb.recycle_ddb();
+ERROR:  DuckDB execution is not available because the pg_duckdb extension is not installed in this database
+HINT:  Run "CREATE EXTENSION pg_duckdb" first.
+DROP SCHEMA duckdb CASCADE;
+NOTICE:  drop cascades to function duckdb.recycle_ddb()
+-- The same without a schema with the name of the extension schema, and for
+-- the other functions that use DuckDB
+CREATE SCHEMA without_extension;
+CREATE PROCEDURE without_extension.recycle_ddb()
+    LANGUAGE c AS 'pg_duckdb', 'pgduckdb_recycle_ddb';
+CREATE FUNCTION without_extension.raw_query(text) RETURNS void
+    LANGUAGE c AS 'pg_duckdb', 'pgduckdb_raw_query';
+CREATE FUNCTION without_extension.install_extension(text, text) RETURNS void
+    LANGUAGE c AS 'pg_duckdb', 'install_extension';
+CREATE FUNCTION without_extension.load_extension(text) RETURNS void
+    LANGUAGE c AS 'pg_duckdb', 'duckdb_load_extension';
+CREATE PROCEDURE without_extension.force_motherduck_sync(bool)
+    LANGUAGE c AS 'pg_duckdb', 'force_motherduck_sync';
+CALL without_extension.recycle_ddb();
+ERROR:  DuckDB execution is not available because the pg_duckdb extension is not installed in this database
+HINT:  Run "CREATE EXTENSION pg_duckdb" first.
+SELECT without_extension.raw_query('SELECT 1');
+ERROR:  DuckDB execution is not available because the pg_duckdb extension is not installed in this database
+HINT:  Run "CREATE EXTENSION pg_duckdb" first.
+SELECT without_extension.install_extension('json', 'core');
+ERROR:  DuckDB execution is not available because the pg_duckdb extension is not installed in this database
+HINT:  Run "CREATE EXTENSION pg_duckdb" first.
+SELECT without_extension.load_extension('json');
+ERROR:  DuckDB execution is not available because the pg_duckdb extension is not installed in this database
+HINT:  Run "CREATE EXTENSION pg_duckdb" first.
+CALL without_extension.force_motherduck_sync(false);
+ERROR:  DuckDB execution is not available because the pg_duckdb extension is not installed in this database
+HINT:  Run "CREATE EXTENSION pg_duckdb" first.
+-- Users other than superusers get the same error, instead of the one about
+-- the role
+CREATE ROLE without_extension_user;
+GRANT USAGE ON SCHEMA without_extension TO without_extension_user;
+SET ROLE without_extension_user;
+SELECT without_extension.raw_query('SELECT 1');
+ERROR:  DuckDB execution is not available because the pg_duckdb extension is not installed in this database
+HINT:  Run "CREATE EXTENSION pg_duckdb" first.
+RESET ROLE;
+-- Creating the schema invalidates the metadata cache of pg_duckdb after the
+-- hooks of the statement filled it
+CREATE FUNCTION without_extension.create_duckdb_schema() RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+    EXECUTE 'CREATE SCHEMA duckdb';
+    RETURN 'created';
+END
+$$;
+SELECT without_extension.create_duckdb_schema(), without_extension.raw_query('SELECT 1');
+ERROR:  DuckDB execution is not available because the pg_duckdb extension is not installed in this database
+HINT:  Run "CREATE EXTENSION pg_duckdb" first.
+-- The statement failed, so the schema is not there
+SELECT count(*) FROM pg_namespace WHERE nspname = 'duckdb';
+ count 
+-------
+     0
+(1 row)
+
+-- The functions work once the extension is installed
+CREATE EXTENSION pg_duckdb;
+CALL without_extension.recycle_ddb();
+SELECT without_extension.raw_query('SELECT 42 AS answer');
+NOTICE:  result: answer	
+INTEGER	
+[ Rows: 1]
+42
+
+
+ raw_query 
+-----------
+ 
+(1 row)
+
+CALL duckdb.recycle_ddb();
+SELECT * FROM duckdb.query($$ SELECT 42 AS answer $$);
+ answer 
+--------
+     42
+(1 row)
+
+-- And fail again without it
+DROP EXTENSION pg_duckdb CASCADE;
+SELECT without_extension.raw_query('SELECT 1');
+ERROR:  DuckDB execution is not available because the pg_duckdb extension is not installed in this database
+HINT:  Run "CREATE EXTENSION pg_duckdb" first.
+CALL without_extension.recycle_ddb();
+ERROR:  DuckDB execution is not available because the pg_duckdb extension is not installed in this database
+HINT:  Run "CREATE EXTENSION pg_duckdb" first.
+DROP SCHEMA without_extension CASCADE;
+NOTICE:  drop cascades to 6 other objects
+DETAIL:  drop cascades to function without_extension.recycle_ddb()
+drop cascades to function without_extension.raw_query(text)
+drop cascades to function without_extension.install_extension(text,text)
+drop cascades to function without_extension.load_extension(text)
+drop cascades to function without_extension.force_motherduck_sync(boolean)
+drop cascades to function without_extension.create_duckdb_schema()
+DROP ROLE without_extension_user;
+CREATE EXTENSION pg_duckdb;
+SELECT * FROM duckdb.query($$ SELECT 42 AS answer $$);
+ answer 
+--------
+     42
+(1 row)
+
