@@ -57,17 +57,17 @@ SELECT * FROM bool_tbl;
 CREATE TABLE bpchar_tbl(a CHAR(25) NOT NULL);
 INSERT INTO bpchar_tbl SELECT CAST(a AS VARCHAR) from (VALUES (''), ('test'), ('this is a long string')) t(a);
 SELECT * FROM bpchar_tbl;
-           a           
------------------------
- 
- test
- this is a long string
+             a             
+---------------------------
+                          
+ test                     
+ this is a long string    
 (3 rows)
 
 SELECT * FROM bpchar_tbl WHERE a = 'test';
-  a   
-------
- test
+             a             
+---------------------------
+ test                     
 (1 row)
 
 --- VARCHAR
@@ -350,7 +350,7 @@ SELECT * FROM numeric_as_double;
 -----------------------
            0.234234234
                       
- 4.582345020342342e+20
+ 458234502034234200000
 (3 rows)
 
 RESET duckdb.convert_unsupported_numeric_to_double;
@@ -499,7 +499,7 @@ INSERT INTO regclass_tbl VALUES (42), (3000000000);
 SELECT * FROM regclass_tbl;
      a      
 ------------
-         42
+ 42
  3000000000
 (2 rows)
 

@@ -1,0 +1,489 @@
+-- A cast to timestamp(p) rounds the fractional seconds to p digits. DuckDB
+-- only rounds them to 0, 3 or 6 digits for such a cast, and does not accept a
+-- precision for timestamptz, so the cast needs to be converted to an
+-- expression that rounds like Postgres does (#1160).
+SET TimeZone = 'America/Los_Angeles';
+CREATE TABLE timestamp_precision_cast (id int, ts timestamp, tstz timestamptz, tx text, d date);
+INSERT INTO timestamp_precision_cast VALUES
+    (1, '2024-11-03 01:30:00.1234', '2024-11-03 01:30:00.1234+00', '2024-11-03 01:30:00.1234', '2024-11-03'),
+    (2, '2024-11-03 01:30:00.4321', '2024-11-03 01:30:00.4321+00', '2024-11-03 01:30:00.4321', '2024-11-03'),
+    (3, NULL, NULL, NULL, NULL),
+    (4, '2024-11-03 01:30:00.678951', '2024-11-03 01:30:00.678951+05:30', '2024-11-03 01:30:00.678951', '2024-11-04'),
+    -- Rounding twice, first to milliseconds, gives another result
+    (5, '2024-11-03 01:30:00.124999', '2024-11-03 01:30:00.124999+00', '2024-11-03 01:30:00.124999', '2024-11-03'),
+    (6, '2024-11-03 01:30:00.949999', '2024-11-03 01:30:00.949999+00', '2024-11-03 01:30:00.949999', '2024-11-03'),
+    -- Exactly halfway, after and before 2000-01-01
+    (7, '2024-01-01 00:00:00.5', '2024-01-01 00:00:00.5+00', '2024-01-01 00:00:00.5', '2024-01-01'),
+    (8, '2024-01-01 00:00:00.000005', '2024-01-01 00:00:00.000005+00', '2024-01-01 00:00:00.000005', '2024-01-01'),
+    (9, '1985-01-01 00:00:00.5', '1985-01-01 00:00:00.5+00', '1985-01-01 00:00:00.5', '1985-01-01'),
+    (10, '1985-01-01 00:00:00.000005', '1985-01-01 00:00:00.000005+00', '1985-01-01 00:00:00.000005', '1985-01-01'),
+    (11, '0044-03-15 12:00:00.555555 BC', '0044-03-15 12:00:00.555555+00 BC', '1944-03-15 12:00:00.555555', '0044-03-15 BC'),
+    (12, '1600-02-29 23:59:59.999995', '1600-02-29 23:59:59.999995+00', '1600-02-29 23:59:59.999995', '1600-02-29'),
+    (13, 'infinity', 'infinity', 'infinity', 'infinity'),
+    (14, '-infinity', '-infinity', '-infinity', '-infinity');
+-- Compare the native result with the DuckDB result for the same query.
+SET duckdb.force_execution = false;
+SELECT id, ts::timestamp(2) AS value FROM timestamp_precision_cast ORDER BY id;
+ id |             value              
+----+--------------------------------
+  1 | Sun Nov 03 01:30:00.12 2024
+  2 | Sun Nov 03 01:30:00.43 2024
+  3 | 
+  4 | Sun Nov 03 01:30:00.68 2024
+  5 | Sun Nov 03 01:30:00.12 2024
+  6 | Sun Nov 03 01:30:00.95 2024
+  7 | Mon Jan 01 00:00:00.5 2024
+  8 | Mon Jan 01 00:00:00 2024
+  9 | Tue Jan 01 00:00:00.5 1985
+ 10 | Tue Jan 01 00:00:00 1985
+ 11 | Fri Mar 15 12:00:00.56 0044 BC
+ 12 | Wed Mar 01 00:00:00 1600
+ 13 | infinity
+ 14 | -infinity
+(14 rows)
+
+SELECT id, ts::timestamp(0) AS p0, ts::timestamp(1) AS p1, ts::timestamp(3) AS p3 FROM timestamp_precision_cast ORDER BY id;
+ id |             p0              |              p1               |               p3                
+----+-----------------------------+-------------------------------+---------------------------------
+  1 | Sun Nov 03 01:30:00 2024    | Sun Nov 03 01:30:00.1 2024    | Sun Nov 03 01:30:00.123 2024
+  2 | Sun Nov 03 01:30:00 2024    | Sun Nov 03 01:30:00.4 2024    | Sun Nov 03 01:30:00.432 2024
+  3 |                             |                               | 
+  4 | Sun Nov 03 01:30:01 2024    | Sun Nov 03 01:30:00.7 2024    | Sun Nov 03 01:30:00.679 2024
+  5 | Sun Nov 03 01:30:00 2024    | Sun Nov 03 01:30:00.1 2024    | Sun Nov 03 01:30:00.125 2024
+  6 | Sun Nov 03 01:30:01 2024    | Sun Nov 03 01:30:00.9 2024    | Sun Nov 03 01:30:00.95 2024
+  7 | Mon Jan 01 00:00:01 2024    | Mon Jan 01 00:00:00.5 2024    | Mon Jan 01 00:00:00.5 2024
+  8 | Mon Jan 01 00:00:00 2024    | Mon Jan 01 00:00:00 2024      | Mon Jan 01 00:00:00 2024
+  9 | Tue Jan 01 00:00:00 1985    | Tue Jan 01 00:00:00.5 1985    | Tue Jan 01 00:00:00.5 1985
+ 10 | Tue Jan 01 00:00:00 1985    | Tue Jan 01 00:00:00 1985      | Tue Jan 01 00:00:00 1985
+ 11 | Fri Mar 15 12:00:01 0044 BC | Fri Mar 15 12:00:00.6 0044 BC | Fri Mar 15 12:00:00.556 0044 BC
+ 12 | Wed Mar 01 00:00:00 1600    | Wed Mar 01 00:00:00 1600      | Wed Mar 01 00:00:00 1600
+ 13 | infinity                    | infinity                      | infinity
+ 14 | -infinity                   | -infinity                     | -infinity
+(14 rows)
+
+SELECT id, ts::timestamp(4) AS p4, ts::timestamp(5) AS p5, ts::timestamp(6) AS p6 FROM timestamp_precision_cast ORDER BY id;
+ id |                p4                |                p5                 |                 p6                 
+----+----------------------------------+-----------------------------------+------------------------------------
+  1 | Sun Nov 03 01:30:00.1234 2024    | Sun Nov 03 01:30:00.1234 2024     | Sun Nov 03 01:30:00.1234 2024
+  2 | Sun Nov 03 01:30:00.4321 2024    | Sun Nov 03 01:30:00.4321 2024     | Sun Nov 03 01:30:00.4321 2024
+  3 |                                  |                                   | 
+  4 | Sun Nov 03 01:30:00.679 2024     | Sun Nov 03 01:30:00.67895 2024    | Sun Nov 03 01:30:00.678951 2024
+  5 | Sun Nov 03 01:30:00.125 2024     | Sun Nov 03 01:30:00.125 2024      | Sun Nov 03 01:30:00.124999 2024
+  6 | Sun Nov 03 01:30:00.95 2024      | Sun Nov 03 01:30:00.95 2024       | Sun Nov 03 01:30:00.949999 2024
+  7 | Mon Jan 01 00:00:00.5 2024       | Mon Jan 01 00:00:00.5 2024        | Mon Jan 01 00:00:00.5 2024
+  8 | Mon Jan 01 00:00:00 2024         | Mon Jan 01 00:00:00.00001 2024    | Mon Jan 01 00:00:00.000005 2024
+  9 | Tue Jan 01 00:00:00.5 1985       | Tue Jan 01 00:00:00.5 1985        | Tue Jan 01 00:00:00.5 1985
+ 10 | Tue Jan 01 00:00:00 1985         | Tue Jan 01 00:00:00 1985          | Tue Jan 01 00:00:00.000005 1985
+ 11 | Fri Mar 15 12:00:00.5556 0044 BC | Fri Mar 15 12:00:00.55555 0044 BC | Fri Mar 15 12:00:00.555555 0044 BC
+ 12 | Wed Mar 01 00:00:00 1600         | Tue Feb 29 23:59:59.99999 1600    | Tue Feb 29 23:59:59.999995 1600
+ 13 | infinity                         | infinity                          | infinity
+ 14 | -infinity                        | -infinity                         | -infinity
+(14 rows)
+
+SELECT id, tstz::timestamptz(0) AS p0, tstz::timestamptz(2) AS p2 FROM timestamp_precision_cast ORDER BY id;
+ id |               p0                |                 p2                 
+----+---------------------------------+------------------------------------
+  1 | Sat Nov 02 18:30:00 2024 PDT    | Sat Nov 02 18:30:00.12 2024 PDT
+  2 | Sat Nov 02 18:30:00 2024 PDT    | Sat Nov 02 18:30:00.43 2024 PDT
+  3 |                                 | 
+  4 | Sat Nov 02 13:00:01 2024 PDT    | Sat Nov 02 13:00:00.68 2024 PDT
+  5 | Sat Nov 02 18:30:00 2024 PDT    | Sat Nov 02 18:30:00.12 2024 PDT
+  6 | Sat Nov 02 18:30:01 2024 PDT    | Sat Nov 02 18:30:00.95 2024 PDT
+  7 | Sun Dec 31 16:00:01 2023 PST    | Sun Dec 31 16:00:00.5 2023 PST
+  8 | Sun Dec 31 16:00:00 2023 PST    | Sun Dec 31 16:00:00 2023 PST
+  9 | Mon Dec 31 16:00:00 1984 PST    | Mon Dec 31 16:00:00.5 1984 PST
+ 10 | Mon Dec 31 16:00:00 1984 PST    | Mon Dec 31 16:00:00 1984 PST
+ 11 | Fri Mar 15 04:07:03 0044 LMT BC | Fri Mar 15 04:07:02.56 0044 LMT BC
+ 12 | Tue Feb 29 16:07:02 1600 LMT    | Tue Feb 29 16:07:02 1600 LMT
+ 13 | infinity                        | infinity
+ 14 | -infinity                       | -infinity
+(14 rows)
+
+SELECT id, tstz::timestamptz(5) AS p5, tstz::timestamptz(6) AS p6 FROM timestamp_precision_cast ORDER BY id;
+ id |                  p5                   |                   p6                   
+----+---------------------------------------+----------------------------------------
+  1 | Sat Nov 02 18:30:00.1234 2024 PDT     | Sat Nov 02 18:30:00.1234 2024 PDT
+  2 | Sat Nov 02 18:30:00.4321 2024 PDT     | Sat Nov 02 18:30:00.4321 2024 PDT
+  3 |                                       | 
+  4 | Sat Nov 02 13:00:00.67895 2024 PDT    | Sat Nov 02 13:00:00.678951 2024 PDT
+  5 | Sat Nov 02 18:30:00.125 2024 PDT      | Sat Nov 02 18:30:00.124999 2024 PDT
+  6 | Sat Nov 02 18:30:00.95 2024 PDT       | Sat Nov 02 18:30:00.949999 2024 PDT
+  7 | Sun Dec 31 16:00:00.5 2023 PST        | Sun Dec 31 16:00:00.5 2023 PST
+  8 | Sun Dec 31 16:00:00.00001 2023 PST    | Sun Dec 31 16:00:00.000005 2023 PST
+  9 | Mon Dec 31 16:00:00.5 1984 PST        | Mon Dec 31 16:00:00.5 1984 PST
+ 10 | Mon Dec 31 16:00:00 1984 PST          | Mon Dec 31 16:00:00.000005 1984 PST
+ 11 | Fri Mar 15 04:07:02.55555 0044 LMT BC | Fri Mar 15 04:07:02.555555 0044 LMT BC
+ 12 | Tue Feb 29 16:07:01.99999 1600 LMT    | Tue Feb 29 16:07:01.999995 1600 LMT
+ 13 | infinity                              | infinity
+ 14 | -infinity                             | -infinity
+(14 rows)
+
+SELECT id,
+       tx::timestamp(2) AS text_to_timestamp,
+       d::timestamp(2) AS date_to_timestamp,
+       ts::timestamp(4)::timestamp(1) AS nested,
+       '2024-11-03 01:30:00.678951'::timestamp(2) AS constant
+FROM timestamp_precision_cast ORDER BY id;
+ id |      text_to_timestamp      |      date_to_timestamp      |            nested             |          constant           
+----+-----------------------------+-----------------------------+-------------------------------+-----------------------------
+  1 | Sun Nov 03 01:30:00.12 2024 | Sun Nov 03 00:00:00 2024    | Sun Nov 03 01:30:00.1 2024    | Sun Nov 03 01:30:00.68 2024
+  2 | Sun Nov 03 01:30:00.43 2024 | Sun Nov 03 00:00:00 2024    | Sun Nov 03 01:30:00.4 2024    | Sun Nov 03 01:30:00.68 2024
+  3 |                             |                             |                               | Sun Nov 03 01:30:00.68 2024
+  4 | Sun Nov 03 01:30:00.68 2024 | Mon Nov 04 00:00:00 2024    | Sun Nov 03 01:30:00.7 2024    | Sun Nov 03 01:30:00.68 2024
+  5 | Sun Nov 03 01:30:00.12 2024 | Sun Nov 03 00:00:00 2024    | Sun Nov 03 01:30:00.1 2024    | Sun Nov 03 01:30:00.68 2024
+  6 | Sun Nov 03 01:30:00.95 2024 | Sun Nov 03 00:00:00 2024    | Sun Nov 03 01:30:01 2024      | Sun Nov 03 01:30:00.68 2024
+  7 | Mon Jan 01 00:00:00.5 2024  | Mon Jan 01 00:00:00 2024    | Mon Jan 01 00:00:00.5 2024    | Sun Nov 03 01:30:00.68 2024
+  8 | Mon Jan 01 00:00:00 2024    | Mon Jan 01 00:00:00 2024    | Mon Jan 01 00:00:00 2024      | Sun Nov 03 01:30:00.68 2024
+  9 | Tue Jan 01 00:00:00.5 1985  | Tue Jan 01 00:00:00 1985    | Tue Jan 01 00:00:00.5 1985    | Sun Nov 03 01:30:00.68 2024
+ 10 | Tue Jan 01 00:00:00 1985    | Tue Jan 01 00:00:00 1985    | Tue Jan 01 00:00:00 1985      | Sun Nov 03 01:30:00.68 2024
+ 11 | Wed Mar 15 12:00:00.56 1944 | Fri Mar 15 00:00:00 0044 BC | Fri Mar 15 12:00:00.6 0044 BC | Sun Nov 03 01:30:00.68 2024
+ 12 | Wed Mar 01 00:00:00 1600    | Tue Feb 29 00:00:00 1600    | Wed Mar 01 00:00:00 1600      | Sun Nov 03 01:30:00.68 2024
+ 13 | infinity                    | infinity                    | infinity                      | Sun Nov 03 01:30:00.68 2024
+ 14 | -infinity                   | -infinity                   | -infinity                     | Sun Nov 03 01:30:00.68 2024
+(14 rows)
+
+SELECT id, tstz::timestamp(2) AS timestamptz_to_timestamp, ts::timestamptz(2) AS timestamp_to_timestamptz
+FROM timestamp_precision_cast ORDER BY id;
+ id |    timestamptz_to_timestamp    |      timestamp_to_timestamptz      
+----+--------------------------------+------------------------------------
+  1 | Sat Nov 02 18:30:00.12 2024    | Sun Nov 03 01:30:00.12 2024 PST
+  2 | Sat Nov 02 18:30:00.43 2024    | Sun Nov 03 01:30:00.43 2024 PST
+  3 |                                | 
+  4 | Sat Nov 02 13:00:00.68 2024    | Sun Nov 03 01:30:00.68 2024 PST
+  5 | Sat Nov 02 18:30:00.12 2024    | Sun Nov 03 01:30:00.12 2024 PST
+  6 | Sat Nov 02 18:30:00.95 2024    | Sun Nov 03 01:30:00.95 2024 PST
+  7 | Sun Dec 31 16:00:00.5 2023     | Mon Jan 01 00:00:00.5 2024 PST
+  8 | Sun Dec 31 16:00:00 2023       | Mon Jan 01 00:00:00 2024 PST
+  9 | Mon Dec 31 16:00:00.5 1984     | Tue Jan 01 00:00:00.5 1985 PST
+ 10 | Mon Dec 31 16:00:00 1984       | Tue Jan 01 00:00:00 1985 PST
+ 11 | Fri Mar 15 04:07:02.56 0044 BC | Fri Mar 15 12:00:00.56 0044 LMT BC
+ 12 | Tue Feb 29 16:07:02 1600       | Wed Mar 01 00:00:00 1600 LMT
+ 13 | infinity                       | infinity
+ 14 | -infinity                      | -infinity
+(14 rows)
+
+SET duckdb.force_execution = true;
+SELECT id, ts::timestamp(2) AS value FROM timestamp_precision_cast ORDER BY id;
+ id |             value              
+----+--------------------------------
+  1 | Sun Nov 03 01:30:00.12 2024
+  2 | Sun Nov 03 01:30:00.43 2024
+  3 | 
+  4 | Sun Nov 03 01:30:00.68 2024
+  5 | Sun Nov 03 01:30:00.12 2024
+  6 | Sun Nov 03 01:30:00.95 2024
+  7 | Mon Jan 01 00:00:00.5 2024
+  8 | Mon Jan 01 00:00:00 2024
+  9 | Tue Jan 01 00:00:00.5 1985
+ 10 | Tue Jan 01 00:00:00 1985
+ 11 | Fri Mar 15 12:00:00.56 0044 BC
+ 12 | Wed Mar 01 00:00:00 1600
+ 13 | infinity
+ 14 | -infinity
+(14 rows)
+
+SELECT id, ts::timestamp(0) AS p0, ts::timestamp(1) AS p1, ts::timestamp(3) AS p3 FROM timestamp_precision_cast ORDER BY id;
+ id |             p0              |              p1               |               p3                
+----+-----------------------------+-------------------------------+---------------------------------
+  1 | Sun Nov 03 01:30:00 2024    | Sun Nov 03 01:30:00.1 2024    | Sun Nov 03 01:30:00.123 2024
+  2 | Sun Nov 03 01:30:00 2024    | Sun Nov 03 01:30:00.4 2024    | Sun Nov 03 01:30:00.432 2024
+  3 |                             |                               | 
+  4 | Sun Nov 03 01:30:01 2024    | Sun Nov 03 01:30:00.7 2024    | Sun Nov 03 01:30:00.679 2024
+  5 | Sun Nov 03 01:30:00 2024    | Sun Nov 03 01:30:00.1 2024    | Sun Nov 03 01:30:00.125 2024
+  6 | Sun Nov 03 01:30:01 2024    | Sun Nov 03 01:30:00.9 2024    | Sun Nov 03 01:30:00.95 2024
+  7 | Mon Jan 01 00:00:01 2024    | Mon Jan 01 00:00:00.5 2024    | Mon Jan 01 00:00:00.5 2024
+  8 | Mon Jan 01 00:00:00 2024    | Mon Jan 01 00:00:00 2024      | Mon Jan 01 00:00:00 2024
+  9 | Tue Jan 01 00:00:00 1985    | Tue Jan 01 00:00:00.5 1985    | Tue Jan 01 00:00:00.5 1985
+ 10 | Tue Jan 01 00:00:00 1985    | Tue Jan 01 00:00:00 1985      | Tue Jan 01 00:00:00 1985
+ 11 | Fri Mar 15 12:00:01 0044 BC | Fri Mar 15 12:00:00.6 0044 BC | Fri Mar 15 12:00:00.556 0044 BC
+ 12 | Wed Mar 01 00:00:00 1600    | Wed Mar 01 00:00:00 1600      | Wed Mar 01 00:00:00 1600
+ 13 | infinity                    | infinity                      | infinity
+ 14 | -infinity                   | -infinity                     | -infinity
+(14 rows)
+
+SELECT id, ts::timestamp(4) AS p4, ts::timestamp(5) AS p5, ts::timestamp(6) AS p6 FROM timestamp_precision_cast ORDER BY id;
+ id |                p4                |                p5                 |                 p6                 
+----+----------------------------------+-----------------------------------+------------------------------------
+  1 | Sun Nov 03 01:30:00.1234 2024    | Sun Nov 03 01:30:00.1234 2024     | Sun Nov 03 01:30:00.1234 2024
+  2 | Sun Nov 03 01:30:00.4321 2024    | Sun Nov 03 01:30:00.4321 2024     | Sun Nov 03 01:30:00.4321 2024
+  3 |                                  |                                   | 
+  4 | Sun Nov 03 01:30:00.679 2024     | Sun Nov 03 01:30:00.67895 2024    | Sun Nov 03 01:30:00.678951 2024
+  5 | Sun Nov 03 01:30:00.125 2024     | Sun Nov 03 01:30:00.125 2024      | Sun Nov 03 01:30:00.124999 2024
+  6 | Sun Nov 03 01:30:00.95 2024      | Sun Nov 03 01:30:00.95 2024       | Sun Nov 03 01:30:00.949999 2024
+  7 | Mon Jan 01 00:00:00.5 2024       | Mon Jan 01 00:00:00.5 2024        | Mon Jan 01 00:00:00.5 2024
+  8 | Mon Jan 01 00:00:00 2024         | Mon Jan 01 00:00:00.00001 2024    | Mon Jan 01 00:00:00.000005 2024
+  9 | Tue Jan 01 00:00:00.5 1985       | Tue Jan 01 00:00:00.5 1985        | Tue Jan 01 00:00:00.5 1985
+ 10 | Tue Jan 01 00:00:00 1985         | Tue Jan 01 00:00:00 1985          | Tue Jan 01 00:00:00.000005 1985
+ 11 | Fri Mar 15 12:00:00.5556 0044 BC | Fri Mar 15 12:00:00.55555 0044 BC | Fri Mar 15 12:00:00.555555 0044 BC
+ 12 | Wed Mar 01 00:00:00 1600         | Tue Feb 29 23:59:59.99999 1600    | Tue Feb 29 23:59:59.999995 1600
+ 13 | infinity                         | infinity                          | infinity
+ 14 | -infinity                        | -infinity                         | -infinity
+(14 rows)
+
+SELECT id, tstz::timestamptz(0) AS p0, tstz::timestamptz(2) AS p2 FROM timestamp_precision_cast ORDER BY id;
+ id |               p0                |                 p2                 
+----+---------------------------------+------------------------------------
+  1 | Sat Nov 02 18:30:00 2024 PDT    | Sat Nov 02 18:30:00.12 2024 PDT
+  2 | Sat Nov 02 18:30:00 2024 PDT    | Sat Nov 02 18:30:00.43 2024 PDT
+  3 |                                 | 
+  4 | Sat Nov 02 13:00:01 2024 PDT    | Sat Nov 02 13:00:00.68 2024 PDT
+  5 | Sat Nov 02 18:30:00 2024 PDT    | Sat Nov 02 18:30:00.12 2024 PDT
+  6 | Sat Nov 02 18:30:01 2024 PDT    | Sat Nov 02 18:30:00.95 2024 PDT
+  7 | Sun Dec 31 16:00:01 2023 PST    | Sun Dec 31 16:00:00.5 2023 PST
+  8 | Sun Dec 31 16:00:00 2023 PST    | Sun Dec 31 16:00:00 2023 PST
+  9 | Mon Dec 31 16:00:00 1984 PST    | Mon Dec 31 16:00:00.5 1984 PST
+ 10 | Mon Dec 31 16:00:00 1984 PST    | Mon Dec 31 16:00:00 1984 PST
+ 11 | Fri Mar 15 04:07:03 0044 LMT BC | Fri Mar 15 04:07:02.56 0044 LMT BC
+ 12 | Tue Feb 29 16:07:02 1600 LMT    | Tue Feb 29 16:07:02 1600 LMT
+ 13 | infinity                        | infinity
+ 14 | -infinity                       | -infinity
+(14 rows)
+
+SELECT id, tstz::timestamptz(5) AS p5, tstz::timestamptz(6) AS p6 FROM timestamp_precision_cast ORDER BY id;
+ id |                  p5                   |                   p6                   
+----+---------------------------------------+----------------------------------------
+  1 | Sat Nov 02 18:30:00.1234 2024 PDT     | Sat Nov 02 18:30:00.1234 2024 PDT
+  2 | Sat Nov 02 18:30:00.4321 2024 PDT     | Sat Nov 02 18:30:00.4321 2024 PDT
+  3 |                                       | 
+  4 | Sat Nov 02 13:00:00.67895 2024 PDT    | Sat Nov 02 13:00:00.678951 2024 PDT
+  5 | Sat Nov 02 18:30:00.125 2024 PDT      | Sat Nov 02 18:30:00.124999 2024 PDT
+  6 | Sat Nov 02 18:30:00.95 2024 PDT       | Sat Nov 02 18:30:00.949999 2024 PDT
+  7 | Sun Dec 31 16:00:00.5 2023 PST        | Sun Dec 31 16:00:00.5 2023 PST
+  8 | Sun Dec 31 16:00:00.00001 2023 PST    | Sun Dec 31 16:00:00.000005 2023 PST
+  9 | Mon Dec 31 16:00:00.5 1984 PST        | Mon Dec 31 16:00:00.5 1984 PST
+ 10 | Mon Dec 31 16:00:00 1984 PST          | Mon Dec 31 16:00:00.000005 1984 PST
+ 11 | Fri Mar 15 04:07:02.55555 0044 LMT BC | Fri Mar 15 04:07:02.555555 0044 LMT BC
+ 12 | Tue Feb 29 16:07:01.99999 1600 LMT    | Tue Feb 29 16:07:01.999995 1600 LMT
+ 13 | infinity                              | infinity
+ 14 | -infinity                             | -infinity
+(14 rows)
+
+SELECT id,
+       tx::timestamp(2) AS text_to_timestamp,
+       d::timestamp(2) AS date_to_timestamp,
+       ts::timestamp(4)::timestamp(1) AS nested,
+       '2024-11-03 01:30:00.678951'::timestamp(2) AS constant
+FROM timestamp_precision_cast ORDER BY id;
+ id |      text_to_timestamp      |      date_to_timestamp      |            nested             |          constant           
+----+-----------------------------+-----------------------------+-------------------------------+-----------------------------
+  1 | Sun Nov 03 01:30:00.12 2024 | Sun Nov 03 00:00:00 2024    | Sun Nov 03 01:30:00.1 2024    | Sun Nov 03 01:30:00.68 2024
+  2 | Sun Nov 03 01:30:00.43 2024 | Sun Nov 03 00:00:00 2024    | Sun Nov 03 01:30:00.4 2024    | Sun Nov 03 01:30:00.68 2024
+  3 |                             |                             |                               | Sun Nov 03 01:30:00.68 2024
+  4 | Sun Nov 03 01:30:00.68 2024 | Mon Nov 04 00:00:00 2024    | Sun Nov 03 01:30:00.7 2024    | Sun Nov 03 01:30:00.68 2024
+  5 | Sun Nov 03 01:30:00.12 2024 | Sun Nov 03 00:00:00 2024    | Sun Nov 03 01:30:00.1 2024    | Sun Nov 03 01:30:00.68 2024
+  6 | Sun Nov 03 01:30:00.95 2024 | Sun Nov 03 00:00:00 2024    | Sun Nov 03 01:30:01 2024      | Sun Nov 03 01:30:00.68 2024
+  7 | Mon Jan 01 00:00:00.5 2024  | Mon Jan 01 00:00:00 2024    | Mon Jan 01 00:00:00.5 2024    | Sun Nov 03 01:30:00.68 2024
+  8 | Mon Jan 01 00:00:00 2024    | Mon Jan 01 00:00:00 2024    | Mon Jan 01 00:00:00 2024      | Sun Nov 03 01:30:00.68 2024
+  9 | Tue Jan 01 00:00:00.5 1985  | Tue Jan 01 00:00:00 1985    | Tue Jan 01 00:00:00.5 1985    | Sun Nov 03 01:30:00.68 2024
+ 10 | Tue Jan 01 00:00:00 1985    | Tue Jan 01 00:00:00 1985    | Tue Jan 01 00:00:00 1985      | Sun Nov 03 01:30:00.68 2024
+ 11 | Wed Mar 15 12:00:00.56 1944 | Fri Mar 15 00:00:00 0044 BC | Fri Mar 15 12:00:00.6 0044 BC | Sun Nov 03 01:30:00.68 2024
+ 12 | Wed Mar 01 00:00:00 1600    | Tue Feb 29 00:00:00 1600    | Wed Mar 01 00:00:00 1600      | Sun Nov 03 01:30:00.68 2024
+ 13 | infinity                    | infinity                    | infinity                      | Sun Nov 03 01:30:00.68 2024
+ 14 | -infinity                   | -infinity                   | -infinity                     | Sun Nov 03 01:30:00.68 2024
+(14 rows)
+
+SELECT id, tstz::timestamp(2) AS timestamptz_to_timestamp, ts::timestamptz(2) AS timestamp_to_timestamptz
+FROM timestamp_precision_cast ORDER BY id;
+ id |    timestamptz_to_timestamp    |      timestamp_to_timestamptz      
+----+--------------------------------+------------------------------------
+  1 | Sat Nov 02 18:30:00.12 2024    | Sun Nov 03 01:30:00.12 2024 PST
+  2 | Sat Nov 02 18:30:00.43 2024    | Sun Nov 03 01:30:00.43 2024 PST
+  3 |                                | 
+  4 | Sat Nov 02 13:00:00.68 2024    | Sun Nov 03 01:30:00.68 2024 PST
+  5 | Sat Nov 02 18:30:00.12 2024    | Sun Nov 03 01:30:00.12 2024 PST
+  6 | Sat Nov 02 18:30:00.95 2024    | Sun Nov 03 01:30:00.95 2024 PST
+  7 | Sun Dec 31 16:00:00.5 2023     | Mon Jan 01 00:00:00.5 2024 PST
+  8 | Sun Dec 31 16:00:00 2023       | Mon Jan 01 00:00:00 2024 PST
+  9 | Mon Dec 31 16:00:00.5 1984     | Tue Jan 01 00:00:00.5 1985 PST
+ 10 | Mon Dec 31 16:00:00 1984       | Tue Jan 01 00:00:00 1985 PST
+ 11 | Fri Mar 15 04:07:02.56 0044 BC | Fri Mar 15 12:00:00.56 0044 LMT BC
+ 12 | Tue Feb 29 16:07:02 1600       | Wed Mar 01 00:00:00 1600 LMT
+ 13 | infinity                       | infinity
+ 14 | -infinity                      | -infinity
+(14 rows)
+
+-- The rounded value is the one that the rest of the query uses
+SET duckdb.force_execution = false;
+SELECT id FROM timestamp_precision_cast WHERE ts::timestamp(2) = '2024-11-03 01:30:00.12' ORDER BY id;
+ id 
+----
+  1
+  5
+(2 rows)
+
+SELECT id FROM timestamp_precision_cast WHERE tstz::timestamptz(1) = '2024-11-03 01:30:00.1+00' ORDER BY id;
+ id 
+----
+  1
+  5
+(2 rows)
+
+SELECT ts::timestamp(1) AS rounded, count(*) FROM timestamp_precision_cast GROUP BY ts::timestamp(1) ORDER BY 1;
+            rounded            | count 
+-------------------------------+-------
+ -infinity                     |     1
+ Fri Mar 15 12:00:00.6 0044 BC |     1
+ Wed Mar 01 00:00:00 1600      |     1
+ Tue Jan 01 00:00:00 1985      |     1
+ Tue Jan 01 00:00:00.5 1985    |     1
+ Mon Jan 01 00:00:00 2024      |     1
+ Mon Jan 01 00:00:00.5 2024    |     1
+ Sun Nov 03 01:30:00.1 2024    |     2
+ Sun Nov 03 01:30:00.4 2024    |     1
+ Sun Nov 03 01:30:00.7 2024    |     1
+ Sun Nov 03 01:30:00.9 2024    |     1
+ infinity                      |     1
+                               |     1
+(13 rows)
+
+SELECT id, ts::timestamp(2) - ts::timestamp(0) AS difference, ts::timestamp(1) = ts::timestamp(2) AS equal
+FROM timestamp_precision_cast WHERE id < 13 ORDER BY id;
+ id |   difference    | equal 
+----+-----------------+-------
+  1 | @ 0.12 secs     | f
+  2 | @ 0.43 secs     | f
+  3 |                 | 
+  4 | @ 0.32 secs ago | f
+  5 | @ 0.12 secs     | f
+  6 | @ 0.05 secs ago | f
+  7 | @ 0.5 secs ago  | t
+  8 | @ 0             | t
+  9 | @ 0.5 secs      | t
+ 10 | @ 0             | t
+ 11 | @ 0.44 secs ago | f
+ 12 | @ 0             | t
+(12 rows)
+
+SELECT a.id, b.id FROM timestamp_precision_cast a JOIN timestamp_precision_cast b
+    ON a.ts::timestamp(0) = b.ts::timestamp(1) AND a.id <> b.id
+ORDER BY a.id, b.id;
+ id | id 
+----+----
+  9 | 10
+(1 row)
+
+SET duckdb.force_execution = true;
+SELECT id FROM timestamp_precision_cast WHERE ts::timestamp(2) = '2024-11-03 01:30:00.12' ORDER BY id;
+ id 
+----
+  1
+  5
+(2 rows)
+
+SELECT id FROM timestamp_precision_cast WHERE tstz::timestamptz(1) = '2024-11-03 01:30:00.1+00' ORDER BY id;
+ id 
+----
+  1
+  5
+(2 rows)
+
+SELECT ts::timestamp(1) AS rounded, count(*) FROM timestamp_precision_cast GROUP BY ts::timestamp(1) ORDER BY 1;
+            rounded            | count 
+-------------------------------+-------
+ -infinity                     |     1
+ Fri Mar 15 12:00:00.6 0044 BC |     1
+ Wed Mar 01 00:00:00 1600      |     1
+ Tue Jan 01 00:00:00 1985      |     1
+ Tue Jan 01 00:00:00.5 1985    |     1
+ Mon Jan 01 00:00:00 2024      |     1
+ Mon Jan 01 00:00:00.5 2024    |     1
+ Sun Nov 03 01:30:00.1 2024    |     2
+ Sun Nov 03 01:30:00.4 2024    |     1
+ Sun Nov 03 01:30:00.7 2024    |     1
+ Sun Nov 03 01:30:00.9 2024    |     1
+ infinity                      |     1
+                               |     1
+(13 rows)
+
+SELECT id, ts::timestamp(2) - ts::timestamp(0) AS difference, ts::timestamp(1) = ts::timestamp(2) AS equal
+FROM timestamp_precision_cast WHERE id < 13 ORDER BY id;
+ id |   difference    | equal 
+----+-----------------+-------
+  1 | @ 0.12 secs     | f
+  2 | @ 0.43 secs     | f
+  3 |                 | 
+  4 | @ 0.32 secs ago | f
+  5 | @ 0.12 secs     | f
+  6 | @ 0.05 secs ago | f
+  7 | @ 0.5 secs ago  | t
+  8 | @ 0             | t
+  9 | @ 0.5 secs      | t
+ 10 | @ 0             | t
+ 11 | @ 0.44 secs ago | f
+ 12 | @ 0             | t
+(12 rows)
+
+SELECT a.id, b.id FROM timestamp_precision_cast a JOIN timestamp_precision_cast b
+    ON a.ts::timestamp(0) = b.ts::timestamp(1) AND a.id <> b.id
+ORDER BY a.id, b.id;
+ id | id 
+----+----
+  9 | 10
+(1 row)
+
+-- The result columns have the type of the cast
+CREATE TABLE timestamp_precision_cast_ctas AS
+SELECT id, ts::timestamp(2) AS ts2, tstz::timestamptz(1) AS tstz1 FROM timestamp_precision_cast;
+INSERT INTO timestamp_precision_cast_ctas SELECT id + 100, ts::timestamp(1), tstz::timestamptz(0) FROM timestamp_precision_cast;
+SET duckdb.force_execution = false;
+SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute
+WHERE attrelid = 'timestamp_precision_cast_ctas'::regclass AND attnum > 0 ORDER BY attnum;
+ attname |          format_type           
+---------+--------------------------------
+ id      | integer
+ ts2     | timestamp(2) without time zone
+ tstz1   | timestamp(1) with time zone
+(3 rows)
+
+SELECT * FROM timestamp_precision_cast_ctas WHERE id IN (4, 5, 9, 13, 104, 105, 109, 113) ORDER BY id;
+ id  |             ts2             |             tstz1              
+-----+-----------------------------+--------------------------------
+   4 | Sun Nov 03 01:30:00.68 2024 | Sat Nov 02 13:00:00.7 2024 PDT
+   5 | Sun Nov 03 01:30:00.12 2024 | Sat Nov 02 18:30:00.1 2024 PDT
+   9 | Tue Jan 01 00:00:00.5 1985  | Mon Dec 31 16:00:00.5 1984 PST
+  13 | infinity                    | infinity
+ 104 | Sun Nov 03 01:30:00.7 2024  | Sat Nov 02 13:00:01 2024 PDT
+ 105 | Sun Nov 03 01:30:00.1 2024  | Sat Nov 02 18:30:00 2024 PDT
+ 109 | Tue Jan 01 00:00:00.5 1985  | Mon Dec 31 16:00:00 1984 PST
+ 113 | infinity                    | infinity
+(8 rows)
+
+SET duckdb.force_execution = true;
+DROP TABLE timestamp_precision_cast_ctas;
+-- A DuckDB table stores the rounded value too
+CREATE TEMP TABLE timestamp_precision_cast_duckdb USING duckdb AS
+SELECT id, ts::timestamp(2) AS ts2, tstz::timestamptz(1) AS tstz1 FROM timestamp_precision_cast;
+SELECT * FROM timestamp_precision_cast_duckdb WHERE id IN (4, 5, 9, 13) ORDER BY id;
+ id |             ts2             |             tstz1              
+----+-----------------------------+--------------------------------
+  4 | Sun Nov 03 01:30:00.68 2024 | Sat Nov 02 13:00:00.7 2024 PDT
+  5 | Sun Nov 03 01:30:00.12 2024 | Sat Nov 02 18:30:00.1 2024 PDT
+  9 | Tue Jan 01 00:00:00.5 1985  | Mon Dec 31 16:00:00.5 1984 PST
+ 13 | infinity                    | infinity
+(4 rows)
+
+SELECT id, ts2::timestamp(1) AS ts1 FROM timestamp_precision_cast_duckdb WHERE ts2::timestamp(1) = '2024-11-03 01:30:00.1' ORDER BY id;
+ id |            ts1             
+----+----------------------------
+  1 | Sun Nov 03 01:30:00.1 2024
+  5 | Sun Nov 03 01:30:00.1 2024
+(2 rows)
+
+DROP TABLE timestamp_precision_cast_duckdb;
+-- A prepared statement
+PREPARE timestamp_precision_cast_stmt AS
+SELECT id, ts::timestamp(2) AS ts2, tstz::timestamptz(2) AS tstz2 FROM timestamp_precision_cast
+WHERE ts::timestamp(0) > '2024-06-01' ORDER BY id;
+EXECUTE timestamp_precision_cast_stmt;
+ id |             ts2             |              tstz2              
+----+-----------------------------+---------------------------------
+  1 | Sun Nov 03 01:30:00.12 2024 | Sat Nov 02 18:30:00.12 2024 PDT
+  2 | Sun Nov 03 01:30:00.43 2024 | Sat Nov 02 18:30:00.43 2024 PDT
+  4 | Sun Nov 03 01:30:00.68 2024 | Sat Nov 02 13:00:00.68 2024 PDT
+  5 | Sun Nov 03 01:30:00.12 2024 | Sat Nov 02 18:30:00.12 2024 PDT
+  6 | Sun Nov 03 01:30:00.95 2024 | Sat Nov 02 18:30:00.95 2024 PDT
+ 13 | infinity                    | infinity
+(6 rows)
+
+DEALLOCATE timestamp_precision_cast_stmt;
+DROP TABLE timestamp_precision_cast;

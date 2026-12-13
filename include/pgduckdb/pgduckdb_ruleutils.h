@@ -20,12 +20,15 @@ const char *pgduckdb_db_and_schema_string(const char *postgres_schema_name, cons
 bool pgduckdb_is_duckdb_row(Oid type_oid);
 bool pgduckdb_is_unresolved_type(Oid type_oid);
 bool pgduckdb_is_fake_type(Oid type_oid);
+int32 pgduckdb_length_coercion_cast_typmod(FuncExpr *expr, int32 typmod);
+void pgduckdb_apply_length_coercion(StringInfo buf, int cast_start, FuncExpr *expr, int32 typmod);
 bool pgduckdb_var_is_duckdb_row(Var *var);
 bool pgduckdb_func_returns_duckdb_row(RangeTblFunction *rtfunc);
 Var *pgduckdb_duckdb_subscript_var(Expr *expr);
 bool pgduckdb_reconstruct_star_step(StarReconstructionContext *ctx, ListCell *tle_cell);
 bool pgduckdb_replace_subquery_with_view(Query *query, StringInfo buf);
 int pgduckdb_show_type(Const *constval, int original_showtype);
+const char *pgduckdb_const_type_name(Const *constval, const char *extval);
 bool pgduckdb_subscript_has_custom_alias(Plan *plan, List *rtable, Var *subscript_var, char *colname);
 SubscriptingRef *pgduckdb_strip_first_subscript(SubscriptingRef *sbsref, StringInfo buf);
 char *pgduckdb_write_row_refname(StringInfo buf, char *refname, bool is_top_level);

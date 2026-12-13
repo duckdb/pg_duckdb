@@ -79,6 +79,14 @@ ORDER BY
     average_rating DESC;
 ```
 
+To give such a file a name and regular columns, so that queries don't need the location and the `r['...']` syntax, create a [foreign table](docs/foreign_tables.md) for it:
+
+```sql
+CREATE FOREIGN TABLE reviews () SERVER duckdb OPTIONS (location 's3://your-bucket/reviews.parquet');
+
+SELECT product_name, AVG(rating) AS average_rating FROM reviews GROUP BY product_name;
+```
+
 ### Combining PostgreSQL and DuckDB data
 
 You can easily join your PostgreSQL tables with external data from your data lake.
@@ -161,13 +169,13 @@ GROUP BY date;
 Run PostgreSQL with pg_duckdb pre-installed in a docker container:
 
 ```bash
-docker run -d -e POSTGRES_PASSWORD=duckdb pgduckdb/pgduckdb:18-v1.1.1
+docker run -d -e POSTGRES_PASSWORD=duckdb pgduckdb/pgduckdb:18-v1.2.2
 ```
 
 With MotherDuck:
 ```bash
 export MOTHERDUCK_TOKEN=<your_token>
-docker run -d -e POSTGRES_PASSWORD=duckdb -e MOTHERDUCK_TOKEN pgduckdb/pgduckdb:18-v1.1.1
+docker run -d -e POSTGRES_PASSWORD=duckdb -e MOTHERDUCK_TOKEN pgduckdb/pgduckdb:18-v1.2.2
 ```
 
 ### Try with Hydra
@@ -239,7 +247,7 @@ We welcome contributions! Please see:
 
 ## Requirements
 
-- **PostgreSQL**: 14, 15, 16, 17, 18
+- **PostgreSQL**: 14, 15, 16, 17, 18, 19
 - **Operating Systems**: Ubuntu 22.04-24.04, macOS
 
 ## License

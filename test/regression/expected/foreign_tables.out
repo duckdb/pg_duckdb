@@ -1,0 +1,802 @@
+-- parquet
+CREATE FOREIGN TABLE external_parquet ()
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.parquet',
+    format   'parquet',
+    options  '{"filename": true, "file_row_number": true}'
+  );
+SELECT "sepal.length", "file_row_number", "filename" FROM external_parquet ORDER BY "sepal.length", "file_row_number" LIMIT 5;
+ sepal.length | file_row_number |        filename         
+--------------+-----------------+-------------------------
+          4.3 |              13 | ../../data/iris.parquet
+          4.4 |               8 | ../../data/iris.parquet
+          4.4 |              38 | ../../data/iris.parquet
+          4.4 |              42 | ../../data/iris.parquet
+          4.5 |              41 | ../../data/iris.parquet
+(5 rows)
+
+SELECT count(*) FROM external_parquet;
+ count 
+-------
+   150
+(1 row)
+
+ALTER TABLE external_parquet RENAME TO external_parquet_renamed;
+SELECT count(*) FROM external_parquet_renamed;
+ count 
+-------
+   150
+(1 row)
+
+ALTER FOREIGN TABLE external_parquet_renamed RENAME TO external_parquet_renamed_1;
+SELECT count(*) FROM external_parquet_renamed_1;
+ count 
+-------
+   150
+(1 row)
+
+CREATE SCHEMA external_parquet_schema;
+SET search_path to external_parquet_schema;
+CREATE FOREIGN TABLE external_parquet ()
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.parquet'
+  );
+SELECT count(*) FROM external_parquet;
+ count 
+-------
+   150
+(1 row)
+
+DROP FOREIGN TABLE external_parquet;
+RESET search_path;
+-- CSV
+CREATE FOREIGN TABLE external_csv ()
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.csv',
+    format   'csv',
+    options  '{"header": true}'
+  );
+SELECT count(*) FROM external_csv;
+ count 
+-------
+   150
+(1 row)
+
+SELECT min("sepal.length"), max("sepal.length") FROM external_csv;
+ min | max 
+-----+-----
+ 4.3 | 7.9
+(1 row)
+
+-- JSON
+CREATE FOREIGN TABLE external_json ()
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/table.json',
+    format   'json'
+  );
+SELECT count(*) FROM external_json;
+ count 
+-------
+   100
+(1 row)
+
+SELECT sum(a), min(b), max(c) FROM external_json;
+ sum  |  min   |  max  
+------+--------+-------
+ 5050 | json_1 | 100.5
+(1 row)
+
+-- CTAS from foreign table
+CREATE TABLE json_tbl AS SELECT * FROM external_json;
+SELECT count(*) FROM json_tbl;
+ count 
+-------
+   100
+(1 row)
+
+SELECT sum(a), min(b), max(c) FROM json_tbl;
+ sum  |  min   |  max  
+------+--------+-------
+ 5050 | json_1 | 100.5
+(1 row)
+
+DROP FOREIGN TABLE external_parquet_renamed_1;
+DROP FOREIGN TABLE external_csv;
+DROP FOREIGN TABLE external_json;
+DROP TABLE json_tbl;
+-- Foreign tables are not created in DuckDB. A query reads them by calling the
+-- reader function directly, so there is nothing in DuckDB that can get out of
+-- sync with the Postgres catalog.
+CREATE TABLE pg_varieties (variety text, code int);
+INSERT INTO pg_varieties VALUES ('Setosa', 1), ('Versicolor', 2), ('Virginica', 3);
+CREATE FOREIGN TABLE ft_inline ()
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.parquet'
+  );
+-- A rolled back transaction does not break the queries after it
+\c
+BEGIN;
+SELECT count(*) FROM ft_inline;
+ count 
+-------
+   150
+(1 row)
+
+ROLLBACK;
+SELECT count(*) FROM ft_inline;
+ count 
+-------
+   150
+(1 row)
+
+-- Neither does a failed query
+\c
+SELECT variety::int FROM ft_inline LIMIT 1;
+ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) Conversion Error: Could not convert string 'Setosa' to INT32 when casting from source column variety
+
+LINE 1: SELECT (variety)::integer AS variety FROM (SELECT "sepal.length", "sepal...
+                        ^^^^^^^^^
+SELECT count(*) FROM ft_inline;
+ count 
+-------
+   150
+(1 row)
+
+-- DuckDB CTAS and materialized views in a session that did not use the table yet
+\c
+CREATE TEMP TABLE ft_inline_ddb USING duckdb AS SELECT * FROM ft_inline;
+SELECT count(*) FROM ft_inline_ddb;
+ count 
+-------
+   150
+(1 row)
+
+DROP TABLE ft_inline_ddb;
+\c
+CREATE MATERIALIZED VIEW ft_inline_mv AS SELECT variety, count(*) AS cnt FROM ft_inline GROUP BY variety;
+SELECT * FROM ft_inline_mv ORDER BY variety;
+  variety   | cnt 
+------------+-----
+ Setosa     |  50
+ Versicolor |  50
+ Virginica  |  50
+(3 rows)
+
+REFRESH MATERIALIZED VIEW ft_inline_mv;
+DROP MATERIALIZED VIEW ft_inline_mv;
+-- Prepared statements keep working when the DuckDB instance is replaced
+PREPARE ft_inline_count AS SELECT count(*) FROM ft_inline;
+EXECUTE ft_inline_count;
+ count 
+-------
+   150
+(1 row)
+
+CALL duckdb.recycle_ddb();
+EXECUTE ft_inline_count;
+ count 
+-------
+   150
+(1 row)
+
+DEALLOCATE ft_inline_count;
+-- Column references qualified with the table name or an alias, joins and subqueries
+SELECT ft_inline.variety, count(*) FROM ft_inline GROUP BY ft_inline.variety ORDER BY 1;
+  variety   | count 
+------------+-------
+ Setosa     |    50
+ Versicolor |    50
+ Virginica  |    50
+(3 rows)
+
+SELECT a.variety, count(*)
+FROM ft_inline a JOIN ft_inline b ON a.variety = b.variety AND a."sepal.length" > 7.5
+GROUP BY a.variety ORDER BY 1;
+  variety  | count 
+-----------+-------
+ Virginica |   300
+(1 row)
+
+SELECT count(*) FROM ft_inline, ft_inline AS other
+WHERE ft_inline.variety = other.variety AND ft_inline."sepal.length" > 7.5;
+ count 
+-------
+   300
+(1 row)
+
+SELECT count(*) FROM ft_inline WHERE "sepal.length" > (SELECT avg("sepal.length") FROM ft_inline);
+ count 
+-------
+    70
+(1 row)
+
+WITH setosa AS (SELECT * FROM ft_inline WHERE variety = 'Setosa')
+SELECT count(*) FROM setosa WHERE EXISTS (SELECT 1 FROM ft_inline f WHERE f.variety = setosa.variety);
+ count 
+-------
+    50
+(1 row)
+
+SELECT pg_varieties.code, count(*)
+FROM ft_inline JOIN pg_varieties ON pg_varieties.variety = ft_inline.variety
+GROUP BY pg_varieties.code ORDER BY 1;
+ code | count 
+------+-------
+    1 |    50
+    2 |    50
+    3 |    50
+(3 rows)
+
+CREATE VIEW ft_inline_view AS SELECT variety, count(*) AS cnt FROM ft_inline GROUP BY variety;
+SELECT * FROM ft_inline_view ORDER BY variety;
+  variety   | cnt 
+------------+-----
+ Setosa     |  50
+ Versicolor |  50
+ Virginica  |  50
+(3 rows)
+
+-- Renaming, moving and changing the owner are plain catalog changes
+ALTER FOREIGN TABLE ft_inline RENAME TO ft_inline_renamed;
+\c
+SELECT count(*) FROM ft_inline_renamed;
+ count 
+-------
+   150
+(1 row)
+
+SELECT * FROM ft_inline_view ORDER BY variety;
+  variety   | cnt 
+------------+-----
+ Setosa     |  50
+ Versicolor |  50
+ Virginica  |  50
+(3 rows)
+
+CREATE SCHEMA ft_inline_schema;
+ALTER FOREIGN TABLE ft_inline_renamed SET SCHEMA ft_inline_schema;
+SELECT count(*) FROM ft_inline_schema.ft_inline_renamed;
+ count 
+-------
+   150
+(1 row)
+
+CREATE ROLE ft_inline_owner;
+ALTER FOREIGN TABLE ft_inline_schema.ft_inline_renamed OWNER TO ft_inline_owner;
+ALTER FOREIGN TABLE ft_inline_schema.ft_inline_renamed OWNER TO CURRENT_USER;
+DROP ROLE ft_inline_owner;
+ALTER FOREIGN TABLE ft_inline_schema.ft_inline_renamed SET SCHEMA public;
+ALTER TABLE ft_inline_renamed RENAME TO ft_inline;
+-- The public and main schemas of Postgres do not share their foreign tables
+CREATE SCHEMA main;
+CREATE FOREIGN TABLE main.ft_inline ()
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/table.json',
+    format   'json'
+  );
+SELECT (SELECT count(*) FROM public.ft_inline) AS public_count, (SELECT count(*) FROM main.ft_inline) AS main_count;
+ public_count | main_count 
+--------------+------------
+          150 |        100
+(1 row)
+
+DROP SCHEMA main CASCADE;
+NOTICE:  drop cascades to foreign table main.ft_inline
+-- Changing the options takes effect for the next query
+ALTER FOREIGN TABLE ft_inline OPTIONS (
+  SET location '../../data/iris.csv',
+  ADD format   'csv',
+  SET reader   'read_csv',
+  ADD options  '{"header": true}'
+);
+SELECT ftoptions FROM pg_foreign_table WHERE ftrelid = 'ft_inline'::regclass;
+                                       ftoptions                                        
+----------------------------------------------------------------------------------------
+ {location=../../data/iris.csv,reader=read_csv,format=csv,"options={\"header\": true}"}
+(1 row)
+
+\c
+SELECT count(*), min("sepal.length"), max("sepal.length") FROM ft_inline;
+ count | min | max 
+-------+-----+-----
+   150 | 4.3 | 7.9
+(1 row)
+
+SELECT * FROM ft_inline_view ORDER BY variety;
+  variety   | cnt 
+------------+-----
+ Setosa     |  50
+ Versicolor |  50
+ Virginica  |  50
+(3 rows)
+
+-- Invalid options are rejected
+ALTER FOREIGN TABLE ft_inline OPTIONS (SET format 'parquet');
+ERROR:  Reader 'read_csv' does not read format 'parquet'
+HINT:  Set both options, the reader of this format is 'read_parquet'.
+ALTER FOREIGN TABLE ft_inline OPTIONS (SET reader 'read_text');
+ERROR:  Unsupported reader 'read_text' for duckdb foreign table
+HINT:  Supported readers are read_parquet, read_csv, and read_json.
+ALTER FOREIGN TABLE ft_inline OPTIONS (SET reader 'range(3); SELECT');
+ERROR:  Unsupported reader 'range(3); SELECT' for duckdb foreign table
+HINT:  Supported readers are read_parquet, read_csv, and read_json.
+ALTER FOREIGN TABLE ft_inline OPTIONS (SET format 'xml');
+ERROR:  Unsupported format 'xml' for duckdb foreign table
+HINT:  Supported formats are parquet, csv, and json.
+ALTER FOREIGN TABLE ft_inline OPTIONS (DROP location);
+ERROR:  Missing required option 'location' for duckdb foreign table
+ALTER FOREIGN TABLE ft_inline OPTIONS (SET options '[1, 2]');
+ERROR:  Option 'options' of a duckdb foreign table must be a JSON object
+ALTER FOREIGN TABLE ft_inline OPTIONS (ADD unknown 'value');
+ERROR:  Unknown option: 'unknown' for duckdb foreign table
+-- The names in "options" are the names of the parameters of the DuckDB
+-- function. They are not values, so only plain identifiers are accepted, to
+-- keep them from changing the query that reads the table.
+CREATE FOREIGN TABLE ft_injection (variety text)
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.parquet',
+    options  '{"binary_as_string = false) UNION ALL SELECT version() --": 1}'
+  );
+ERROR:  Invalid name "binary_as_string = false) UNION ALL SELECT version() --" in option 'options' of a duckdb foreign table
+HINT:  The names are parameters of the DuckDB function that reads the table, they can only contain letters, digits and underscores.
+ALTER FOREIGN TABLE ft_inline OPTIONS (SET options '{"header\" = true) --": 1}');
+ERROR:  Invalid name "header" = true) --" in option 'options' of a duckdb foreign table
+HINT:  The names are parameters of the DuckDB function that reads the table, they can only contain letters, digits and underscores.
+ALTER FOREIGN TABLE ft_inline OPTIONS (SET options '{"": 1}');
+ERROR:  Invalid name "" in option 'options' of a duckdb foreign table
+HINT:  The names are parameters of the DuckDB function that reads the table, they can only contain letters, digits and underscores.
+ALTER FOREIGN TABLE ft_inline OPTIONS (SET options '"header"');
+ERROR:  Option 'options' of a duckdb foreign table must be a JSON object
+-- Arrays and objects in "options" are passed as DuckDB lists and structs, and
+-- the fields of a struct keep the order in which they are written
+CREATE FOREIGN TABLE ft_nested_options ()
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.csv',
+    format   'csv',
+    options  '{"header": false, "skip": 1, "nullstr": ["", "NA"], "quote": "\"", "escape": "\\",
+               "columns": {"sepal_length": "DOUBLE", "sepal_width": "DOUBLE", "petal_length": "DOUBLE",
+                           "petal_width": "DOUBLE", "kind": "VARCHAR"}}'
+  );
+SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute
+WHERE attrelid = 'ft_nested_options'::regclass AND attnum > 0 ORDER BY attnum;
+   attname    |   format_type    
+--------------+------------------
+ sepal_length | double precision
+ sepal_width  | double precision
+ petal_length | double precision
+ petal_width  | double precision
+ kind         | text
+(5 rows)
+
+SELECT kind, count(*), max(sepal_length) FROM ft_nested_options GROUP BY kind ORDER BY kind;
+    kind    | count | max 
+------------+-------+-----
+ Setosa     |    50 | 5.8
+ Versicolor |    50 |   7
+ Virginica  |    50 | 7.9
+(3 rows)
+
+DROP FOREIGN TABLE ft_nested_options;
+-- Without a format the reader follows from the file extension of the location
+CREATE FOREIGN TABLE ft_extension () SERVER duckdb OPTIONS (location '../../data/iris.csv');
+SELECT ftoptions FROM pg_foreign_table WHERE ftrelid = 'ft_extension'::regclass;
+                   ftoptions                    
+------------------------------------------------
+ {location=../../data/iris.csv,reader=read_csv}
+(1 row)
+
+SELECT count(*), max("sepal.length") FROM ft_extension;
+ count | max 
+-------+-----
+   150 | 7.9
+(1 row)
+
+-- Also when the reader that was stored for the table is dropped
+ALTER FOREIGN TABLE ft_extension OPTIONS (SET location '../../data/iris.parquet', DROP reader);
+SELECT ftoptions FROM pg_foreign_table WHERE ftrelid = 'ft_extension'::regclass;
+             ftoptions              
+------------------------------------
+ {location=../../data/iris.parquet}
+(1 row)
+
+SELECT count(*), max("sepal.length") FROM ft_extension;
+ count | max 
+-------+-----
+   150 | 7.9
+(1 row)
+
+ALTER FOREIGN TABLE ft_extension OPTIONS (SET location '../../data/iris');
+ERROR:  Cannot tell the format of location '../../data/iris' of a duckdb foreign table
+HINT:  Set the format option, supported formats are parquet, csv, and json.
+DROP FOREIGN TABLE ft_extension;
+CREATE FOREIGN TABLE ft_extension () SERVER duckdb OPTIONS (location '../../data/*');
+ERROR:  Cannot tell the format of location '../../data/*' of a duckdb foreign table
+HINT:  Set the format option, supported formats are parquet, csv, and json.
+CREATE FOREIGN TABLE ft_extension () SERVER duckdb OPTIONS (location '../../data/missing.JSON.gz');
+ERROR:  (PGDuckDB/DuckdbUtilityHook_Cpp) IO Error: Could not infer the columns of the foreign table: No files found that match the pattern "../../data/missing.JSON.gz"
+
+LINE 1: SELECT * FROM read_json('../../data/missing.JSON.gz') LIMIT 0
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+-- pg_dump writes the options as they are stored, so with the reader
+CREATE FOREIGN TABLE ft_dumped ("sepal.length" double precision, variety text)
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.csv',
+    reader   'read_csv',
+    format   'csv',
+    options  '{"header": true}'
+  );
+SELECT ftoptions FROM pg_foreign_table WHERE ftrelid = 'ft_dumped'::regclass;
+                                       ftoptions                                        
+----------------------------------------------------------------------------------------
+ {location=../../data/iris.csv,reader=read_csv,format=csv,"options={\"header\": true}"}
+(1 row)
+
+SELECT count(*), max("sepal.length") FROM ft_dumped;
+ count | max 
+-------+-----
+   150 | 7.9
+(1 row)
+
+DROP FOREIGN TABLE ft_dumped;
+CREATE FOREIGN TABLE ft_dumped ()
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/table.json',
+    reader   'read_json'
+  );
+SELECT ftoptions FROM pg_foreign_table WHERE ftrelid = 'ft_dumped'::regclass;
+                     ftoptions                     
+---------------------------------------------------
+ {location=../../data/table.json,reader=read_json}
+(1 row)
+
+SELECT count(*) FROM ft_dumped;
+ count 
+-------
+   100
+(1 row)
+
+DROP FOREIGN TABLE ft_dumped;
+CREATE FOREIGN TABLE ft_dumped () SERVER duckdb OPTIONS (location '../../data/iris.csv', reader 'read_csv', format 'json');
+ERROR:  Reader 'read_csv' does not read format 'json'
+HINT:  Set both options, the reader of this format is 'read_json'.
+CREATE FOREIGN TABLE ft_dumped () SERVER duckdb OPTIONS (location '../../data/iris.csv', reader 'read_text');
+ERROR:  Unsupported reader 'read_text' for duckdb foreign table
+HINT:  Supported readers are read_parquet, read_csv, and read_json.
+CREATE FOREIGN TABLE ft_dumped () SERVER duckdb OPTIONS (location '../../data/iris.csv', reader 'read_csv', reader 'read_csv');
+ERROR:  option "reader" provided more than once
+CREATE FOREIGN TABLE ft_dumped () SERVER duckdb OPTIONS (format 'csv');
+ERROR:  Missing required option 'location' for duckdb foreign table
+-- A DuckDB foreign table is recognized by the type of its server, so the
+-- server can have any name
+ALTER SERVER duckdb RENAME TO duckdb_renamed;
+SELECT count(*) FROM ft_inline;
+ count 
+-------
+   150
+(1 row)
+
+ALTER SERVER duckdb_renamed RENAME TO duckdb;
+CREATE SERVER ft_server TYPE 'foreign_table' FOREIGN DATA WRAPPER duckdb;
+CREATE FOREIGN TABLE ft_other_server () SERVER ft_server OPTIONS (location '../../data/iris.parquet');
+SELECT count(*) FROM ft_other_server;
+ count 
+-------
+   150
+(1 row)
+
+ALTER SERVER ft_server OPTIONS (ADD region 'us-east-1');
+ERROR:  Unknown option: 'region' for a server of duckdb foreign tables
+CREATE USER MAPPING FOR CURRENT_USER SERVER ft_server;
+ERROR:  A server of duckdb foreign tables cannot have user mappings
+DROP SERVER ft_server CASCADE;
+NOTICE:  drop cascades to foreign table ft_other_server
+CREATE SERVER ft_server TYPE 'foreign_table' FOREIGN DATA WRAPPER duckdb OPTIONS (region 'us-east-1');
+ERROR:  Unknown option: 'region' for a server of duckdb foreign tables
+-- The servers that hold the secrets of DuckDB are not for foreign tables
+CREATE SERVER ft_secret_server TYPE 'r2' FOREIGN DATA WRAPPER duckdb;
+CREATE FOREIGN TABLE ft_other_server () SERVER ft_secret_server OPTIONS (location '../../data/iris.parquet');
+ERROR:  Server "ft_secret_server" cannot be used for foreign tables
+HINT:  Use a server of the duckdb foreign data wrapper with type 'foreign_table', like "duckdb".
+DROP SERVER ft_secret_server;
+CREATE FOREIGN TABLE ft_other_server () SERVER ft_no_server OPTIONS (location '../../data/iris.parquet');
+ERROR:  server "ft_no_server" does not exist
+-- A foreign table has its own list of columns, which can be a part of the
+-- columns of the file and in another order. Column aliases are assigned by
+-- position in that list.
+CREATE FOREIGN TABLE ft_columns (variety text, "petal.length" float8, "sepal.length" float8)
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.parquet'
+  );
+SELECT * FROM ft_columns ORDER BY 3, 2, 1 LIMIT 2;
+ variety | petal.length | sepal.length 
+---------+--------------+--------------
+ Setosa  |          1.1 |          4.3
+ Setosa  |          1.3 |          4.4
+(2 rows)
+
+SELECT kind, sepal FROM ft_columns AS t(kind, petal, sepal) ORDER BY sepal DESC, kind LIMIT 2;
+   kind    | sepal 
+-----------+-------
+ Virginica |   7.9
+ Virginica |   7.7
+(2 rows)
+
+SELECT t.kind, count(*) FROM ft_columns AS t(kind) WHERE t.kind <> 'Setosa' GROUP BY t.kind ORDER BY t.kind;
+    kind    | count 
+------------+-------
+ Versicolor |    50
+ Virginica  |    50
+(2 rows)
+
+ALTER FOREIGN TABLE ft_columns DROP COLUMN "petal.length";
+SELECT kind, sepal FROM ft_columns AS t(kind, sepal) ORDER BY sepal DESC, kind LIMIT 2;
+   kind    | sepal 
+-----------+-------
+ Virginica |   7.9
+ Virginica |   7.7
+(2 rows)
+
+SELECT count(*) FROM ONLY ft_columns;
+ count 
+-------
+   150
+(1 row)
+
+DROP FOREIGN TABLE ft_columns;
+-- All columns of the foreign table have to be in the file
+CREATE FOREIGN TABLE ft_columns (variety text, missing int)
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.parquet'
+  );
+SELECT variety FROM ft_columns LIMIT 1;
+ERROR:  (PGDuckDB/CreatePlan) Prepared query returned an error: Binder Error: Referenced column "missing" not found in FROM clause!
+Candidate bindings: "sepal.length"
+
+LINE 1: SELECT variety FROM (SELECT "variety", "missing" FROM read_parquet('../../data/iris.parquet'))...
+                                               ^^^^^^^^^
+DROP FOREIGN TABLE ft_columns;
+-- The privileges of a foreign table are checked like those of any other table
+CREATE ROLE ft_reader IN ROLE duckdb_group, pg_read_server_files, pg_write_server_files;
+CREATE ROLE ft_view_owner IN ROLE duckdb_group, pg_read_server_files, pg_write_server_files;
+SET ROLE ft_reader;
+SELECT count(*) FROM ft_inline;
+ERROR:  permission denied for foreign table ft_inline
+SELECT count(*) FROM pg_varieties WHERE variety IN (SELECT variety FROM ft_inline);
+ERROR:  permission denied for foreign table ft_inline
+RESET ROLE;
+GRANT SELECT ON pg_varieties TO ft_reader;
+GRANT SELECT (variety) ON ft_inline TO ft_reader;
+SET ROLE ft_reader;
+SELECT count(*) FROM ft_inline;
+ count 
+-------
+   150
+(1 row)
+
+SELECT count(*) FROM pg_varieties WHERE variety IN (SELECT variety FROM ft_inline);
+ count 
+-------
+     3
+(1 row)
+
+SELECT variety, count(*) FROM ft_inline GROUP BY variety ORDER BY variety;
+  variety   | count 
+------------+-------
+ Setosa     |    50
+ Versicolor |    50
+ Virginica  |    50
+(3 rows)
+
+SELECT max("sepal.length") FROM ft_inline;
+ERROR:  permission denied for foreign table ft_inline
+SELECT * FROM ft_inline LIMIT 1;
+ERROR:  permission denied for foreign table ft_inline
+RESET ROLE;
+-- A table that is read through a view is checked for the owner of the view
+GRANT SELECT ON ft_inline_view TO ft_reader;
+SET ROLE ft_reader;
+SELECT * FROM ft_inline_view ORDER BY variety;
+  variety   | cnt 
+------------+-----
+ Setosa     |  50
+ Versicolor |  50
+ Virginica  |  50
+(3 rows)
+
+RESET ROLE;
+ALTER VIEW ft_inline_view OWNER TO ft_view_owner;
+SET ROLE ft_reader;
+SELECT * FROM ft_inline_view ORDER BY variety;
+ERROR:  permission denied for foreign table ft_inline
+RESET ROLE;
+GRANT SELECT ON ft_inline TO ft_view_owner;
+SET ROLE ft_reader;
+SELECT * FROM ft_inline_view ORDER BY variety;
+  variety   | cnt 
+------------+-----
+ Setosa     |  50
+ Versicolor |  50
+ Virginica  |  50
+(3 rows)
+
+RESET ROLE;
+-- A prepared statement is checked for the role that executes it
+PREPARE ft_privileges AS SELECT max("sepal.length") FROM ft_inline;
+EXECUTE ft_privileges;
+ max 
+-----
+ 7.9
+(1 row)
+
+SET ROLE ft_reader;
+EXECUTE ft_privileges;
+ERROR:  permission denied for foreign table ft_inline
+RESET ROLE;
+EXECUTE ft_privileges;
+ max 
+-----
+ 7.9
+(1 row)
+
+DEALLOCATE ft_privileges;
+ALTER VIEW ft_inline_view OWNER TO CURRENT_USER;
+REVOKE ALL ON ft_inline, ft_inline_view, pg_varieties FROM ft_reader, ft_view_owner;
+DROP ROLE ft_reader, ft_view_owner;
+-- The location is not read for a role that is not allowed to create the table
+CREATE ROLE ft_creator IN ROLE duckdb_group, pg_read_server_files, pg_write_server_files;
+CREATE SCHEMA ft_private;
+SET ROLE ft_creator;
+CREATE FOREIGN TABLE ft_private.ft_created () SERVER duckdb OPTIONS (location '../../data/missing.parquet');
+ERROR:  permission denied for schema ft_private
+RESET ROLE;
+GRANT ALL ON SCHEMA ft_private TO ft_creator;
+REVOKE USAGE ON FOREIGN SERVER duckdb FROM PUBLIC;
+SET ROLE ft_creator;
+CREATE FOREIGN TABLE ft_private.ft_created () SERVER duckdb OPTIONS (location '../../data/missing.parquet');
+ERROR:  permission denied for foreign server duckdb
+RESET ROLE;
+GRANT USAGE ON FOREIGN SERVER duckdb TO PUBLIC;
+SET ROLE ft_creator;
+CREATE FOREIGN TABLE ft_private.ft_created () SERVER duckdb OPTIONS (location '../../data/iris.parquet');
+SELECT count(*) FROM ft_private.ft_created;
+ count 
+-------
+   150
+(1 row)
+
+RESET ROLE;
+DROP SCHEMA ft_private CASCADE;
+NOTICE:  drop cascades to foreign table ft_private.ft_created
+DROP ROLE ft_creator;
+-- Of the definition of a foreign table only the parts that are used to read
+-- it can be changed
+ALTER FOREIGN TABLE ft_inline RENAME COLUMN variety TO kind;
+ERROR:  Renaming a column of a DuckDB foreign table is not supported
+ALTER TABLE ft_inline RENAME COLUMN variety TO kind;
+ERROR:  Renaming a column of a DuckDB foreign table is not supported
+ALTER FOREIGN TABLE ft_inline ADD COLUMN extra int;
+ERROR:  This ALTER TABLE command is not supported for DuckDB foreign tables
+HINT:  The options, the owner, the name and the schema of the table can be changed, and columns can be dropped. For other changes the table has to be created again.
+ALTER FOREIGN TABLE ft_inline ALTER COLUMN variety TYPE varchar(10);
+ERROR:  This ALTER TABLE command is not supported for DuckDB foreign tables
+HINT:  The options, the owner, the name and the schema of the table can be changed, and columns can be dropped. For other changes the table has to be created again.
+ALTER FOREIGN TABLE ft_inline ALTER COLUMN variety SET NOT NULL;
+ERROR:  This ALTER TABLE command is not supported for DuckDB foreign tables
+HINT:  The options, the owner, the name and the schema of the table can be changed, and columns can be dropped. For other changes the table has to be created again.
+ALTER FOREIGN TABLE ft_inline ALTER COLUMN variety OPTIONS (ADD column_name 'kind');
+ERROR:  This ALTER TABLE command is not supported for DuckDB foreign tables
+HINT:  The options, the owner, the name and the schema of the table can be changed, and columns can be dropped. For other changes the table has to be created again.
+ALTER FOREIGN TABLE ft_inline ADD CONSTRAINT ft_check CHECK (variety <> '');
+ERROR:  This ALTER TABLE command is not supported for DuckDB foreign tables
+HINT:  The options, the owner, the name and the schema of the table can be changed, and columns can be dropped. For other changes the table has to be created again.
+ALTER FOREIGN TABLE ft_inline OPTIONS (SET location '../../data/iris.parquet'), ADD COLUMN extra int;
+ERROR:  This ALTER TABLE command is not supported for DuckDB foreign tables
+HINT:  The options, the owner, the name and the schema of the table can be changed, and columns can be dropped. For other changes the table has to be created again.
+CREATE FOREIGN TABLE ft_column_options (variety text OPTIONS (column_name 'kind'))
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.parquet'
+  );
+ERROR:  The columns of a duckdb foreign table do not take options
+CREATE FOREIGN TABLE ft_column_options (variety text NOT NULL DEFAULT 'Setosa')
+  SERVER duckdb
+  OPTIONS (
+    location '../../data/iris.parquet'
+  );
+ERROR:  DuckDB foreign tables do not support column constraints and defaults
+-- It cannot be read through another table either, Postgres would do that
+CREATE TABLE ft_parent (variety text) PARTITION BY LIST (variety);
+ALTER TABLE ft_parent ATTACH PARTITION ft_inline FOR VALUES IN ('Setosa');
+ERROR:  A DuckDB foreign table cannot be a partition
+DROP TABLE ft_parent;
+CREATE TABLE ft_parent (variety text);
+ALTER FOREIGN TABLE ft_inline INHERIT ft_parent;
+ERROR:  This ALTER TABLE command is not supported for DuckDB foreign tables
+HINT:  The options, the owner, the name and the schema of the table can be changed, and columns can be dropped. For other changes the table has to be created again.
+ALTER TABLE ft_parent INHERIT ft_inline;
+ERROR:  Inheriting from a DuckDB foreign table is not supported
+DROP TABLE ft_parent;
+CREATE TABLE ft_child () INHERITS (ft_inline);
+ERROR:  Inheriting from a DuckDB foreign table is not supported
+SELECT ftoptions FROM pg_foreign_table WHERE ftrelid = 'ft_inline'::regclass;
+                                       ftoptions                                        
+----------------------------------------------------------------------------------------
+ {location=../../data/iris.csv,reader=read_csv,format=csv,"options={\"header\": true}"}
+(1 row)
+
+-- A Postgres table can be filled from a foreign table
+CREATE TABLE ft_inserted (variety text, cnt bigint);
+INSERT INTO ft_inserted SELECT variety, count(*) FROM ft_inline GROUP BY variety;
+INSERT INTO ft_inserted SELECT variety, 0 FROM pg_varieties
+WHERE variety NOT IN (SELECT variety FROM ft_inline WHERE variety <> 'Setosa');
+WITH lengths AS (SELECT variety, max("sepal.length") AS len FROM ft_inline GROUP BY variety)
+INSERT INTO ft_inserted SELECT variety, len::bigint FROM lengths WHERE variety = 'Virginica';
+SELECT * FROM ft_inserted ORDER BY variety, cnt;
+  variety   | cnt 
+------------+-----
+ Setosa     |   0
+ Setosa     |  50
+ Versicolor |  50
+ Virginica  |   8
+ Virginica  |  50
+(5 rows)
+
+DROP TABLE ft_inserted;
+-- COPY of a foreign table copies the result of a query on it, to the client
+-- with Postgres and to a file with DuckDB
+CREATE FOREIGN TABLE ft_copied () SERVER duckdb OPTIONS (location '../../data/uppercase.parquet');
+COPY ft_copied TO STDOUT;
+1	2
+COPY ft_copied (lower, "UPPER") TO STDOUT (FORMAT csv, HEADER);
+lower,UPPER
+2,1
+\set pwd `pwd`
+\set ft_copied_path '\'' :pwd '/tmp_check/ft_copied.parquet'  '\''
+COPY ft_copied (lower, "UPPER") TO :ft_copied_path;
+SELECT * FROM read_parquet(:ft_copied_path);
+ lower | UPPER 
+-------+-------
+     2 |     1
+(1 row)
+
+-- The rows of a foreign table cannot be locked
+SELECT * FROM ft_copied FOR UPDATE;
+ERROR:  cannot lock rows in DuckDB foreign table "ft_copied"
+SELECT * FROM pg_varieties WHERE code IN (SELECT lower FROM ft_copied FOR SHARE);
+ERROR:  cannot lock rows in DuckDB foreign table "ft_copied"
+DROP FOREIGN TABLE ft_copied;
+-- Foreign tables are read-only
+INSERT INTO ft_inline VALUES (1, 2, 3, 4, 'x');
+ERROR:  DuckDB foreign tables are read-only
+UPDATE ft_inline SET variety = 'x';
+ERROR:  DuckDB foreign tables are read-only
+DELETE FROM ft_inline;
+ERROR:  DuckDB foreign tables are read-only
+TRUNCATE ft_inline;
+ERROR:  cannot truncate foreign table "ft_inline"
+ANALYZE ft_inline;
+WARNING:  skipping "ft_inline" --- cannot analyze this foreign table
+IMPORT FOREIGN SCHEMA ft_schema FROM SERVER duckdb INTO public;
+ERROR:  foreign-data wrapper "duckdb" does not support IMPORT FOREIGN SCHEMA
+-- Nothing was created for the foreign tables in DuckDB
+SELECT * FROM duckdb.query($$ SELECT count(*) AS duckdb_views FROM duckdb_views() WHERE NOT internal $$);
+ duckdb_views 
+--------------
+            0
+(1 row)
+
+DROP VIEW ft_inline_view;
+DROP FOREIGN TABLE ft_inline;
+DROP TABLE pg_varieties;

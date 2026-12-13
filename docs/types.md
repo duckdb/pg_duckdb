@@ -169,6 +169,8 @@ LINE 6:  some_func(r['somecol']) as somecol
 
 In such cases a simple workaround is often to add an explicit cast to the type that the function accepts, such as `some_func(r['somecol']::text) as somecol`. If this happens for builtin Postgres functions, please open an issue on the `pg_duckdb` repository. That way we can consider adding explicit support for these functions.
 
-### `duckdb.json`
+### `duckdb.any_json`
 
-The `duckdb.json` type is used as arguments to DuckDB JSON functions. This type exists so that these functions can take values of `json`, `jsonb` and `duckdb.unresolved_type`.
+The `duckdb.any_json` type is used as arguments to DuckDB JSON functions. This type exists so that these functions can take values of `json`, `jsonb` and `duckdb.unresolved_type`.
+
+Before version 1.3.0 this type was called `duckdb.json`. It was renamed because `pg_dump` identifies a cast by the names of its source and target types without their schemas, so the casts to `duckdb.json` could not be told apart from the casts to the `json` type of Postgres. Existing views that use the type keep working after `ALTER EXTENSION pg_duckdb UPDATE`. SQL text that spells out the old name, such as an explicit `::duckdb.json` cast in a query or in the body of a function, needs to be changed.

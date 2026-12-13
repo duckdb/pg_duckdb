@@ -22,12 +22,21 @@ static GucStringAssignHook prev_tz_assign_hook = nullptr;
 namespace pgduckdb {
 
 namespace {
+/*
+ * The result is used as the boot value of a GUC, which Postgres does not copy,
+ * so it must stay valid for the lifetime of the process. This runs when the
+ * library is loaded, which with shared_preload_libraries happens in the
+ * postmaster, whose memory contexts are deleted in its child processes. So
+ * this can't be palloc'd.
+ */
 char *
 MakeDirName(const char *name) {
 	StringInfoData buf;
 	initStringInfo(&buf);
 	appendStringInfo(&buf, "%s/pg_duckdb/%s", DataDir, name);
-	return buf.data;
+	char *dir_name = strdup(buf.data);
+	pfree(buf.data);
+	return dir_name;
 }
 
 template <typename T>
@@ -129,14 +138,17 @@ char *duckdb_postgres_role = strdup("");
 bool duckdb_force_motherduck_views = false;
 
 int duckdb_threads = -1;
+int duckdb_async_threads = -1;
 int duckdb_maximum_memory = 4096; /* 4GB in MB */
 char *duckdb_disabled_filesystems = strdup("");
 char *duckdb_allowed_directories = strdup("");
 bool duckdb_enable_external_access = true;
 bool duckdb_allow_community_extensions = false;
+bool duckdb_allow_unredacted_secrets = false;
 bool duckdb_allow_unsigned_extensions = false;
 bool duckdb_autoinstall_known_extensions = true;
 bool duckdb_autoload_known_extensions = true;
+bool duckdb_ieee_floating_point_ops = false;
 char *duckdb_temp_directory = MakeDirName("temp");
 char *duckdb_extension_directory = MakeDirName("extensions");
 char *duckdb_max_temp_directory_size = strdup("");
@@ -187,6 +199,10 @@ InitGUC() {
 	DefineCustomDuckDBVariable("duckdb.allow_community_extensions", "Disable installing community extensions",
 	                           &duckdb_allow_community_extensions, PGC_SUSET);
 
+	DefineCustomDuckDBVariable("duckdb.allow_unredacted_secrets",
+	                           "Allow DuckDB to show unredacted secrets, and write secrets unmasked to the server log",
+	                           &duckdb_allow_unredacted_secrets, PGC_SUSET);
+
 	DefineCustomDuckDBVariable("duckdb.allow_unsigned_extensions",
 	                           "Allow DuckDB to load extensions with invalid or missing signatures",
 	                           &duckdb_allow_unsigned_extensions, PGC_SUSET);
@@ -200,6 +216,11 @@ InitGUC() {
 	    "duckdb.autoload_known_extensions",
 	    "Whether known extensions are allowed to be automatically loaded when a DuckDB query depends on them",
 	    &duckdb_autoload_known_extensions, PGC_SUSET);
+
+	DefineCustomDuckDBVariable(
+	    "duckdb.ieee_floating_point_ops",
+	    "Whether floating point operations in DuckDB return Infinity or NaN instead of raising an error",
+	    &duckdb_ieee_floating_point_ops);
 
 	DefineCustomDuckDBVariable("duckdb.max_memory", "The maximum memory DuckDB can use in MB (e.g., 4096 for 4GB)",
 	                           &duckdb_maximum_memory, 0, INT_MAX, PGC_SUSET, GUC_UNIT_MB);
@@ -229,6 +250,9 @@ InitGUC() {
 	DefineCustomDuckDBVariable("duckdb.worker_threads",
 	                           "Maximum number of DuckDB threads per Postgres backend, alias for duckdb.threads",
 	                           &duckdb_threads, -1, 1024, PGC_SUSET);
+	DefineCustomDuckDBVariable("duckdb.async_threads",
+	                           "Maximum number of DuckDB asynchronous I/O threads per Postgres backend.",
+	                           &duckdb_async_threads, -1, 1024, PGC_SUSET);
 
 	DefineCustomDuckDBVariable("duckdb.default_collation",
 	                           "The default collation to use for DuckDB queries, e.g., 'en_us'",
@@ -254,6 +278,18 @@ InitGUC() {
 
 	DefineCustomDuckDBVariable("duckdb.custom_user_agent", "Additional user agent string to append to 'pg_duckdb'",
 	                           &duckdb_custom_user_agent, PGC_SUSET);
+
+	/*
+	 * Reject unknown duckdb.* GUCs (PG15+). MarkGUCPrefixReserved reserves the
+	 * prefix so later SET duckdb.<unknown> fails. On PG14 only
+	 * EmitWarningsOnPlaceholders exists; it warns about existing placeholders
+	 * at call time but does not reserve the prefix for future SETs.
+	 */
+#if PG_VERSION_NUM >= 150000
+	MarkGUCPrefixReserved("duckdb");
+#else
+	EmitWarningsOnPlaceholders("duckdb");
+#endif
 }
 
 #if PG_VERSION_NUM < 160000
@@ -291,7 +327,8 @@ DuckAssignTimezone_Cpp(const char *tz) {
 	// RefreshConnectionState, and GUCs can be changed outside of transaction
 	// blocks (for instance by being reverted due to SET LOCAL or by SIGHUP)
 	auto connection = pgduckdb::DuckDBManager::GetConnectionUnsafe();
-	pgduckdb::DuckDBQueryOrThrow(*connection, "SET TimeZone =" + duckdb::KeywordHelper::WriteQuoted(tz));
+	pgduckdb::DuckDBQueryOrThrow(*connection,
+	                             "SET TimeZone =" + duckdb::KeywordHelper::WriteQuotedAndEscaped(tz, '\''));
 	elog(DEBUG2, "[PGDuckDB] Set DuckDB option: 'TimeZone'=%s", tz);
 }
 

@@ -1,4 +1,5 @@
 #include "duckdb.hpp"
+#include "duckdb/common/types/decimal.hpp"
 #include "pgduckdb/pg/string_utils.hpp"
 #include "pgduckdb/pgduckdb_types.hpp"
 #include "pgduckdb/pgduckdb_ddl.hpp"
@@ -15,6 +16,9 @@ extern "C" {
 #include "catalog/pg_collation.h"
 #include "commands/dbcommands.h"
 #include "commands/tablecmds.h"
+#include "datatype/timestamp.h"
+#include "executor/executor.h"
+#include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
 #include "lib/stringinfo.h"
@@ -23,7 +27,9 @@ extern "C" {
 #include "parser/parse_collate.h"
 #include "parser/parse_expr.h"
 #include "parser/parse_relation.h"
+#include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/relcache.h"
@@ -39,6 +45,7 @@ extern "C" {
 }
 
 #include "pgduckdb/pgduckdb.h"
+#include "pgduckdb/pgduckdb_foreign_tables.hpp"
 #include "pgduckdb/pgduckdb_table_am.hpp"
 #include "pgduckdb/pgduckdb_duckdb.hpp"
 #include "pgduckdb/pgduckdb_metadata_cache.hpp"
@@ -98,6 +105,126 @@ pgduckdb_is_fake_type(Oid type_oid) {
 	return false;
 }
 
+/*
+ * Returns true if the function expression of a cast, that applies the given
+ * type modifier, is a length coercion that DuckDB does not do like Postgres
+ * does, and that we therefore deparse as a different expression than only the
+ * cast. See pgduckdb_apply_length_coercion for those expressions.
+ */
+static bool
+IsRewrittenLengthCoercion(FuncExpr *expr, int32 typmod) {
+	switch (expr->funcresulttype) {
+	case VARCHAROID:
+	case BPCHAROID:
+		/*
+		 * Only explicit casts truncate. An assignment cast throws an error
+		 * when the string is too long, which we cannot express, so those are
+		 * left alone.
+		 */
+		return expr->funcformat == COERCE_EXPLICIT_CAST && typmod >= (int32)VARHDRSZ;
+	case TIMESTAMPOID:
+	case TIMESTAMPTZOID:
+		return typmod >= 0 && typmod <= MAX_TIMESTAMP_PRECISION;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Returns the type modifier to deparse the cast with, for the function
+ * expression of a cast that applies the given type modifier. That is no type
+ * modifier at all for a length coercion that pgduckdb_apply_length_coercion
+ * deparses as a different expression.
+ */
+int32
+pgduckdb_length_coercion_cast_typmod(FuncExpr *expr, int32 typmod) {
+	return IsRewrittenLengthCoercion(expr, typmod) ? -1 : typmod;
+}
+
+/*
+ * DuckDB does not apply the type modifier of some types like Postgres does:
+ *
+ * - It accepts a cast to varchar(n) or char(n), but it ignores the length: its
+ *   VARCHAR is always unlimited. In Postgres an explicit cast to such a type
+ *   truncates the string to n characters.
+ * - It casts a timestamp(p) to a type that stores seconds (p = 0),
+ *   milliseconds (p = 1 to 3) or microseconds (p = 4 to 6), so the fraction
+ *   is only rounded to 0, 3 or 6 digits, and it does not accept a precision
+ *   for timestamptz at all. Postgres rounds the fraction to p digits.
+ *
+ * So instead of only the cast we generate an expression that does the same in
+ * DuckDB as the cast does in Postgres:
+ *
+ * s::varchar(2)     ->  left((s)::character varying, 2)
+ * s::char(2)        ->  rtrim(left((s)::bpchar, 2), ' ')
+ * t::timestamp(2)   ->  (CASE WHEN isfinite(T)
+ *                             THEN make_timestamp(round(epoch_us(T) - E, -4) + E)
+ *                             ELSE T END)
+ *                       where T is (t)::timestamp without time zone
+ *                       and E is 946684800000000
+ * t::timestamptz(2) ->  the same with make_timestamptz
+ *
+ * Like Postgres, left() counts characters and not bytes. A char(n) is not
+ * padded but stripped of its trailing spaces, because that is what such a
+ * value looks like in DuckDB: we also strip the padding when DuckDB reads a
+ * char(n) column from a Postgres table, and Postgres ignores trailing spaces
+ * of a char(n) anyway. A result column of such a type is padded again when it
+ * gets back to Postgres.
+ *
+ * Postgres rounds a timestamp half away from zero, where zero is its epoch
+ * 2000-01-01 (see AdjustTimestampForTypmod), which matters for a timestamp
+ * before that date that is exactly halfway. So we subtract that epoch (E, in
+ * microseconds since 1970) from the microseconds since 1970, and round()
+ * with a negative number of digits does the same with that integer. Infinite
+ * timestamps don't have an epoch, and stay as they are.
+ *
+ * This is called with the function expression of a cast and the type modifier
+ * that it applies, right after the cast itself was deparsed with the type
+ * modifier that pgduckdb_length_coercion_cast_typmod returned. cast_start is
+ * the position in the buffer where the deparsed cast starts. We replace it
+ * with the expression, in which the deparsed cast can be needed several times.
+ */
+void
+pgduckdb_apply_length_coercion(StringInfo buf, int cast_start, FuncExpr *expr, int32 typmod) {
+	if (!IsRewrittenLengthCoercion(expr, typmod)) {
+		return;
+	}
+
+	char *cast = pstrdup(buf->data + cast_start);
+	buf->len = cast_start;
+	buf->data[buf->len] = '\0';
+
+	switch (expr->funcresulttype) {
+	case VARCHAROID:
+		appendStringInfo(buf, "left(%s, %d)", cast, typmod - (int32)VARHDRSZ);
+		break;
+	case BPCHAROID:
+		appendStringInfo(buf, "rtrim(left(%s, %d), ' ')", cast, typmod - (int32)VARHDRSZ);
+		break;
+	case TIMESTAMPOID:
+	case TIMESTAMPTZOID: {
+		/* Microseconds are all that a timestamp has, so nothing to round */
+		if (typmod == MAX_TIMESTAMP_PRECISION) {
+			appendStringInfoString(buf, cast);
+			break;
+		}
+
+		const char *make_timestamp = expr->funcresulttype == TIMESTAMPOID ? "make_timestamp" : "make_timestamptz";
+		int64 postgres_epoch = (int64)(POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * USECS_PER_DAY;
+		appendStringInfo(buf,
+		                 "(CASE WHEN isfinite(%s) THEN %s(round(epoch_us(%s) - " INT64_FORMAT ", %d) + " INT64_FORMAT
+		                 ") ELSE %s END)",
+		                 cast, make_timestamp, cast, postgres_epoch, typmod - MAX_TIMESTAMP_PRECISION, postgres_epoch,
+		                 cast);
+		break;
+	}
+	default:
+		break;
+	}
+
+	pfree(cast);
+}
+
 static bool
 pgduckdb_is_duckdb_subscript_type(Oid type_oid) {
 	if (pgduckdb_is_unresolved_type(type_oid)) {
@@ -113,6 +240,10 @@ pgduckdb_is_duckdb_subscript_type(Oid type_oid) {
 	}
 
 	if (pgduckdb::DuckdbMapOid() == type_oid) {
+		return true;
+	}
+
+	if (pgduckdb::DuckdbVariantOid() == type_oid) {
 		return true;
 	}
 
@@ -369,6 +500,64 @@ pgduckdb_show_type(Const *constval, int original_showtype) {
 	return original_showtype;
 }
 
+/*
+ * Returns the DuckDB type that keeps the value of an unconstrained NUMERIC
+ * constant, given its numeric_out text. Returns NULL for NaN and the
+ * infinities, for which there is no such type.
+ *
+ * This is the rule DuckDB itself uses for a decimal literal: the width counts
+ * all digits, including the leading zero of a value such as 0.0125, and a
+ * value that needs more than 38 digits becomes a DOUBLE. That way a constant
+ * that has to be quoted, e.g. because it is negative, gets the same type as
+ * one that is passed as a bare literal.
+ */
+static const char *
+NumericConstTypeName(const char *value) {
+	/* numeric_out emits finite values in plain decimal notation: [-]digits[.digits] */
+	const char *digits = value + (*value == '-');
+	size_t integer_digits = strspn(digits, "0123456789");
+	if (integer_digits == 0) {
+		return NULL;
+	}
+
+	const char *end = digits + integer_digits;
+	size_t scale = 0;
+	if (*end == '.') {
+		++end;
+		scale = strspn(end, "0123456789");
+		end += scale;
+	}
+	if (*end != '\0') {
+		return NULL;
+	}
+
+	size_t width = integer_digits + scale;
+	if (width > duckdb::Decimal::MAX_WIDTH_DECIMAL) {
+		return "double";
+	}
+	return psprintf("decimal(%zu,%zu)", width, scale);
+}
+
+/*
+ * Returns the name of the type that get_const_expr casts a constant to.
+ * extval is the text of the constant, as returned by its output function.
+ *
+ * Postgres labels a NUMERIC constant without a typmod as "numeric", which is
+ * an exact type in Postgres. DuckDB reads it as DECIMAL(18,3) though, which
+ * rounds the constant to three decimals and fails for more than 15 integer
+ * digits. So those constants get a type that is derived from their value.
+ */
+const char *
+pgduckdb_const_type_name(Const *constval, const char *extval) {
+	if (constval->consttype == NUMERICOID && constval->consttypmod < 0) {
+		const char *type_name = NumericConstTypeName(extval);
+		if (type_name) {
+			return type_name;
+		}
+	}
+	return format_type_with_typemod(constval->consttype, constval->consttypmod);
+}
+
 bool
 pgduckdb_subscript_has_custom_alias(Plan *plan, List *rtable, Var *subscript_var, char *colname) {
 	/* The first bit of this logic is taken from get_variable() */
@@ -565,6 +754,15 @@ pgduckdb_db_and_schema_string(const char *postgres_schema_name, const char *duck
  */
 char *
 pgduckdb_relation_name(Oid relation_oid) {
+	/*
+	 * DuckDB foreign tables don't exist in the DuckDB catalog. We read them
+	 * with a subquery that calls the DuckDB table function that they are
+	 * defined with.
+	 */
+	if (pgduckdb::pgduckdb_is_foreign_relation(relation_oid)) {
+		return pgduckdb::ForeignTableSubquery(relation_oid);
+	}
+
 	HeapTuple tp = SearchSysCache1(RELOID, ObjectIdGetDatum(relation_oid));
 	if (!HeapTupleIsValid(tp))
 		elog(ERROR, "cache lookup failed for relation %u", relation_oid);
@@ -580,6 +778,95 @@ pgduckdb_relation_name(Oid relation_oid) {
 	ReleaseSysCache(tp);
 
 	return result;
+}
+
+/*
+ * Postgres checks the privileges of the tables of a query when it starts to
+ * execute the plan. The plan of a DuckDB query does not have the tables of the
+ * query in it, so that check never sees them. For a Postgres table that's fine,
+ * because DuckDB reads it with a Postgres query of its own, which is checked.
+ * A DuckDB foreign table is read by DuckDB alone, so we check it here, the same
+ * way as Postgres does: with the privileges and the user that the parser and
+ * the rewriter recorded for the range table entry, which is the owner of the
+ * view for a table that is read through a view.
+ */
+static void
+CheckForeignTablePrivileges(Query *query, RangeTblEntry *rte) {
+#if PG_VERSION_NUM >= 160000
+	if (rte->perminfoindex == 0) {
+		return;
+	}
+	bool allowed = ExecCheckOneRelPerms(getRTEPermissionInfo(query->rteperminfos, rte));
+#else
+	(void)query;
+	bool allowed = ExecCheckRTEPerms(rte);
+#endif
+	if (!allowed) {
+		aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_FOREIGN_TABLE, get_rel_name(rte->relid));
+	}
+}
+
+/*
+ * Prepares the DuckDB foreign tables of a query for being deparsed, see
+ * pgduckdb_relation_name for how that is done. This is called for every query
+ * that is sent to DuckDB, before planning and again when the execution starts.
+ *
+ * The privileges of the tables are checked.
+ *
+ * Locking the rows of a foreign table is refused. DuckDB has no FOR UPDATE
+ * and FOR SHARE clauses, so the query would fail there with a syntax error.
+ *
+ * A foreign table is deparsed as a subquery, which needs an alias, and columns
+ * that are qualified with the name of the table can only be resolved if that
+ * alias is the name of the table. Postgres only prints an alias for a table if
+ * the RTE has one, so we give every RTE of a DuckDB foreign table that lacks
+ * an alias one that matches its name. For Postgres that's the same query.
+ *
+ * Postgres prints ONLY in front of a table that is read without its children.
+ * A DuckDB foreign table cannot have children and DuckDB does not know the
+ * keyword, so we mark the table as read with its children.
+ */
+static bool
+PrepareForeignTables(Node *node, void *context) {
+	if (node == NULL) {
+		return false;
+	}
+
+	if (IsA(node, Query)) {
+		Query *query = (Query *)node;
+		foreach_node(RowMarkClause, row_mark, query->rowMarks) {
+			RangeTblEntry *rte = rt_fetch(row_mark->rti, query->rtable);
+			if (rte->rtekind == RTE_RELATION && pgduckdb::pgduckdb_is_foreign_relation(rte->relid)) {
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				                errmsg("cannot lock rows in DuckDB foreign table \"%s\"", get_rel_name(rte->relid))));
+			}
+		}
+
+		foreach_node(RangeTblEntry, rte, query->rtable) {
+			if (rte->rtekind != RTE_RELATION || !pgduckdb::pgduckdb_is_foreign_relation(rte->relid)) {
+				continue;
+			}
+
+			CheckForeignTablePrivileges(query, rte);
+
+			if (rte->alias == NULL) {
+				rte->alias = makeAlias(rte->eref->aliasname, NIL);
+			}
+			rte->inh = true;
+		}
+
+#if PG_VERSION_NUM >= 160000
+		return query_tree_walker(query, PrepareForeignTables, context, 0);
+#else
+		return query_tree_walker(query, (bool (*)())((void *)PrepareForeignTables), context, 0);
+#endif
+	}
+
+#if PG_VERSION_NUM >= 160000
+	return expression_tree_walker(node, PrepareForeignTables, context);
+#else
+	return expression_tree_walker(node, (bool (*)())((void *)PrepareForeignTables), context);
+#endif
 }
 
 /*
@@ -600,6 +887,7 @@ pgduckdb_relation_name(Oid relation_oid) {
 char *
 pgduckdb_get_querydef(Query *query) {
 	outermost_query = true;
+	PrepareForeignTables((Node *)query, NULL);
 	auto save_nestlevel = NewGUCNestLevel();
 	SetConfigOption("DateStyle", "ISO, YMD", PGC_USERSET, PGC_S_SESSION);
 	char *result = pgduckdb_pg_get_querydef_internal(query, false);
@@ -1251,8 +1539,13 @@ struct PGDuckDBGetOperExprContext {
 	bool is_negated;
 };
 
+static bool
+IsIntegerType(Oid type_oid) {
+	return type_oid == INT2OID || type_oid == INT4OID || type_oid == INT8OID;
+}
+
 void *
-pg_duckdb_get_oper_expr_make_ctx(const char *op_name, Node **, Node **arg2) {
+pg_duckdb_get_oper_expr_make_ctx(const char *op_name, Node **arg1, Node **arg2) {
 	auto ctx = (PGDuckDBGetOperExprContext *)palloc0(sizeof(PGDuckDBGetOperExprContext));
 	ctx->pg_op_name = op_name;
 	ctx->is_likeish_op = false;
@@ -1275,17 +1568,27 @@ pg_duckdb_get_oper_expr_make_ctx(const char *op_name, Node **, Node **arg2) {
 		ctx->duckdb_op_name = "ILIKE";
 		ctx->is_likeish_op = true;
 		ctx->is_negated = true;
+	} else if (AreStringEqual(op_name, "/") && IsIntegerType(exprType(*arg1)) && IsIntegerType(exprType(*arg2))) {
+		/*
+		 * Postgres divides two integers with an integer division that
+		 * truncates towards zero. The / operator of DuckDB always does a
+		 * floating point division, its integer division operator is //.
+		 */
+		ctx->duckdb_op_name = "//";
 	}
 
 	if (ctx->is_likeish_op && IsA(*arg2, FuncExpr)) {
+		/*
+		 * Postgres parses "x LIKE p ESCAPE e" into "x ~~ like_escape(p, e)",
+		 * for ILIKE too. Any other function call is a part of the pattern
+		 * itself, like in "x LIKE upper(p)", and keeps the default escape
+		 * character.
+		 */
 		auto arg2_func = (FuncExpr *)*arg2;
-		auto func_name = get_func_name(arg2_func->funcid);
-		if (!AreStringEqual(func_name, "like_escape") && !AreStringEqual(func_name, "ilike_escape")) {
-			elog(ERROR, "Unexpected function in LIKE expression: '%s'", func_name);
+		if (arg2_func->funcid == F_LIKE_ESCAPE_TEXT_TEXT || arg2_func->funcid == F_LIKE_ESCAPE_BYTEA_BYTEA) {
+			*arg2 = (Node *)linitial(arg2_func->args);
+			ctx->escape_pattern = pgduckdb_deparse_expression((Node *)lsecond(arg2_func->args), nullptr, false, false);
 		}
-
-		*arg2 = (Node *)linitial(arg2_func->args);
-		ctx->escape_pattern = pgduckdb_deparse_expression((Node *)lsecond(arg2_func->args), nullptr, false, false);
 	}
 
 	return ctx;
