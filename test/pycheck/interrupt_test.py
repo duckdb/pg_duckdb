@@ -116,6 +116,10 @@ def test_interrupt(pg: Postgres, tmp_path: Path, statement, interrupt):
     ends_session = interrupt in ("terminate", "transaction_timeout")
     with pg.cur() as cur, pg.cur() as admin:
         pid = cur.connection.info.backend_pid
+        # The first DuckDB query of a session creates its DuckDB instance. On
+        # a server that just started, on a busy machine, that alone can take
+        # longer than the timeouts, which are meant for the statements below.
+        cur.sql("SELECT * FROM duckdb.query($$ SELECT 1 $$)")
         if interrupt.endswith("_timeout"):
             cur.sql(f"SET {interrupt} = '{TIMEOUT}'")
         query = statement(cur, tmp_path)
