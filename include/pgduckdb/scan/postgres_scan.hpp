@@ -47,17 +47,19 @@ public:
 };
 
 // Local State
-#define LOCAL_STATE_SLOT_BATCH_SIZE 32
 struct PostgresScanLocalState : public duckdb::LocalTableFunctionState {
 	PostgresScanLocalState(PostgresScanGlobalState *global_state);
 	~PostgresScanLocalState() override;
 
 	PostgresScanGlobalState *global_state;
-	TupleTableSlot *slots[LOCAL_STATE_SLOT_BATCH_SIZE];
-	// The rows of a parallel scan that the main thread fetched from the Postgres parallel workers: MinimalTuples,
-	// stored one after the other at MAXALIGNed offsets
-	ByteBuffer minimal_tuples;
-	std::vector<size_t> minimal_tuple_offsets;
+	// The batches that the main thread fetched from the Postgres parallel workers (see WorkerBatchHeader), stored
+	// one after the other at MAXALIGNed offsets, and the next one to read
+	ByteBuffer worker_batches;
+	std::vector<size_t> worker_batch_offsets;
+	size_t next_worker_batch;
+	// Whether the Postgres parallel workers have no more rows. The scan is exhausted only once the batches that were
+	// already fetched are read too.
+	bool workers_exhausted;
 
 	size_t output_vector_size;
 	bool exhausted_scan;

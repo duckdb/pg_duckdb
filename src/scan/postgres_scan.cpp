@@ -11,6 +11,7 @@
 #include "pgduckdb/catalog/pgduckdb_table.hpp"
 #include "pgduckdb/scan/postgres_scan.hpp"
 #include "pgduckdb/scan/postgres_table_reader.hpp"
+#include "pgduckdb/scan/postgres_worker_batch.hpp"
 #include "pgduckdb/pgduckdb_types.hpp"
 #include "pgduckdb/pgduckdb_utils.hpp"
 #include "pgduckdb/pg/memory.hpp"
@@ -475,17 +476,9 @@ PostgresScanGlobalState::~PostgresScanGlobalState() {
 //
 
 PostgresScanLocalState::PostgresScanLocalState(PostgresScanGlobalState *_global_state)
-    : global_state(_global_state), minimal_tuples(), minimal_tuple_offsets(), output_vector_size(0),
-      exhausted_scan(false) {
-	RunPostgresOnMainThread("PostgresScanLocalState", [&]() {
-		bool registered = global_state->RegisterLocalState();
-		if (!registered || global_state->MaxThreads() <= 1) {
-			return;
-		}
-		for (int i = 0; i < LOCAL_STATE_SLOT_BATCH_SIZE; i++) {
-			slots[i] = global_state->table_reader_global_state->InitTupleSlot();
-		}
-	});
+    : global_state(_global_state), worker_batches(), worker_batch_offsets(), next_worker_batch(0),
+      workers_exhausted(false), output_vector_size(0), exhausted_scan(false) {
+	RunPostgresOnMainThread("PostgresScanLocalState", [&]() { global_state->RegisterLocalState(); });
 }
 
 PostgresScanLocalState::~PostgresScanLocalState() {
@@ -576,27 +569,20 @@ ScanSingleTuple(duckdb::DataChunk &output, PostgresScanLocalState &local_state) 
 }
 
 /*
- * How many rows the main thread fetches from the Postgres parallel workers at once for a DuckDB thread. Each fetch is
- * a round trip to the main thread, which fetches the rows of all DuckDB threads. Fetching fewer at once makes those
- * round trips the bottleneck, while fetching more makes the reads from the tuple queues of the workers less even,
- * and the rows less likely to be in the CPU cache when they are converted.
- */
-#define WORKER_TUPLES_FETCH_SIZE 1024
-
-/*
- * Fetches the next rows from the Postgres parallel workers. Must be called on the main thread, while holding the
+ * Fetches the next batch from the Postgres parallel workers. Must be called on the main thread, while holding the
  * GlobalProcessLock.
+ *
+ * The main thread only copies the batch: deserializing it is left to the DuckDB thread (see DeserializeWorkerBatch),
+ * because the main thread fetches the batches of all DuckDB threads of the scan.
  */
 static void
-FetchWorkerTuples(PostgresScanLocalState &local_state, size_t max_tuples) {
+FetchWorkerBatch(PostgresScanLocalState &local_state) {
 	auto &table_reader = *local_state.global_state->table_reader_global_state;
-	local_state.minimal_tuples.Clear();
-	local_state.minimal_tuple_offsets.clear();
-	for (size_t i = 0; i < max_tuples; i++) {
-		if (!table_reader.GetNextMinimalWorkerTuple(local_state.minimal_tuples, local_state.minimal_tuple_offsets)) {
-			local_state.exhausted_scan = true;
-			break;
-		}
+	local_state.worker_batches.Clear();
+	local_state.worker_batch_offsets.clear();
+	local_state.next_worker_batch = 0;
+	if (!table_reader.GetNextWorkerBatch(local_state.worker_batches, local_state.worker_batch_offsets)) {
+		local_state.workers_exhausted = true;
 	}
 }
 
@@ -618,8 +604,7 @@ PostgresScanTableFunction::PostgresScanFunction(duckdb::ClientContext &, duckdb:
 		MainThreadDispatcher::ProcessPending();
 	}
 
-	bool is_parallel_scan = local_state.global_state->MaxThreads() > 1;
-	if (!is_parallel_scan) {
+	if (!local_state.global_state->table_reader_global_state->UsesWorkerBatches()) {
 		// Fetching the rows runs the Postgres executor, so it happens on the main thread. Converting them can also need
 		// Postgres code, so they are converted there too.
 		RunPostgresOnMainThread("PostgresScanFunction", [&]() {
@@ -632,33 +617,23 @@ PostgresScanTableFunction::PostgresScanFunction(duckdb::ClientContext &, duckdb:
 			pg::MemoryContextReset(local_state.global_state->duckdb_scan_memory_ctx);
 		});
 	} else {
-		// The main thread copies the rows from the Postgres parallel workers, then this thread converts them. That
-		// is thread-safe, because every local state has its own slots, each with its own tuple descriptor (see
-		// PostgresTableReader::InitTupleSlotUnsafe). Converting types that need Postgres code is dispatched to the
-		// main thread, see InsertTuplesIntoChunk.
-		// When this is the main thread, the other DuckDB threads of the scan wait for it to fetch their rows. So it
-		// serves them in between its own steps, instead of only between the chunks it produces.
-		bool is_main_thread = MainThreadDispatcher::IsMainThread();
-		size_t fetched_tuples = 0;
-		while (fetched_tuples < STANDARD_VECTOR_SIZE && !local_state.exhausted_scan) {
-			size_t max_tuples = std::min<size_t>(WORKER_TUPLES_FETCH_SIZE, STANDARD_VECTOR_SIZE - fetched_tuples);
-			RunPostgresOnMainThread("PostgresScanFunction", [&]() { FetchWorkerTuples(local_state, max_tuples); });
-
-			size_t num_tuples = local_state.minimal_tuple_offsets.size();
-			fetched_tuples += num_tuples;
-			for (size_t batch_start = 0; batch_start < num_tuples; batch_start += LOCAL_STATE_SLOT_BATCH_SIZE) {
-				size_t batch_size = std::min<size_t>(LOCAL_STATE_SLOT_BATCH_SIZE, num_tuples - batch_start);
-				for (size_t i = 0; i < batch_size; i++) {
-					auto minimal_tuple = reinterpret_cast<MinimalTuple>(
-					    local_state.minimal_tuples.Data() + local_state.minimal_tuple_offsets[batch_start + i]);
-					local_state.slots[i] = ExecStoreMinimalTupleUnsafe(minimal_tuple, local_state.slots[i], false);
-					SlotGetAllAttrs(local_state.slots[i]);
-				}
-				InsertTuplesIntoChunk(output, local_state, local_state.slots, batch_size);
-				if (is_main_thread) {
-					MainThreadDispatcher::ProcessPending();
-				}
+		// The Postgres parallel workers converted the rows into DataChunks already, see WrapPlanInWorkerBatch. The
+		// main thread copies them from the workers, and this thread deserializes them, one per call.
+		while (true) {
+			if (local_state.next_worker_batch < local_state.worker_batch_offsets.size()) {
+				DeserializeWorkerBatch(local_state.worker_batches.Data() +
+				                           local_state.worker_batch_offsets[local_state.next_worker_batch],
+				                       output);
+				local_state.next_worker_batch++;
+				local_state.output_vector_size = output.size();
+				local_state.global_state->total_row_count += output.size();
+				break;
 			}
+			if (local_state.workers_exhausted) {
+				local_state.exhausted_scan = true;
+				break;
+			}
+			RunPostgresOnMainThread("PostgresScanFunction", [&]() { FetchWorkerBatch(local_state); });
 		}
 	}
 

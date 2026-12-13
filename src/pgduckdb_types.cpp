@@ -2153,6 +2153,33 @@ ConvertPostgresToDuckValue(Oid attr_type, Datum value, duckdb::Vector &result, i
 	}
 }
 
+/*
+ * Writes the values of the slot, which must all be deformed already, to the given row of output.
+ */
+void
+ConvertPostgresSlotToDuckRow(TupleTableSlot *slot, duckdb::DataChunk &output, duckdb::idx_t row) {
+	for (int duckdb_output_index = 0; duckdb_output_index < slot->tts_tupleDescriptor->natts; duckdb_output_index++) {
+		auto &result = output.data[duckdb_output_index];
+		if (slot->tts_isnull[duckdb_output_index]) {
+			auto &array_mask = duckdb::FlatVector::ValidityMutable(result);
+			array_mask.SetInvalid(row);
+		} else {
+			auto attr = TupleDescAttr(slot->tts_tupleDescriptor, duckdb_output_index);
+			if (attr->attlen == -1) {
+				bool should_free = false;
+				Datum detoasted_value = DetoastPostgresDatum(
+				    reinterpret_cast<varlena *>(slot->tts_values[duckdb_output_index]), &should_free);
+				ConvertPostgresToDuckValue(attr->atttypid, detoasted_value, result, row);
+				if (should_free) {
+					duckdb_free(reinterpret_cast<void *>(detoasted_value));
+				}
+			} else {
+				ConvertPostgresToDuckValue(attr->atttypid, slot->tts_values[duckdb_output_index], result, row);
+			}
+		}
+	}
+}
+
 void
 InsertTupleIntoChunk(duckdb::DataChunk &output, PostgresScanLocalState &scan_local_state, TupleTableSlot *slot) {
 
@@ -2164,172 +2191,10 @@ InsertTupleIntoChunk(duckdb::DataChunk &output, PostgresScanLocalState &scan_loc
 		scan_local_state.output_vector_size += slot->tts_values[0];
 		return;
 	}
-	/* Write tuple columns in output vector. */
-	for (int duckdb_output_index = 0; duckdb_output_index < slot->tts_tupleDescriptor->natts; duckdb_output_index++) {
-		auto &result = output.data[duckdb_output_index];
-		if (slot->tts_isnull[duckdb_output_index]) {
-			auto &array_mask = duckdb::FlatVector::ValidityMutable(result);
-			array_mask.SetInvalid(scan_local_state.output_vector_size);
-		} else {
-			auto attr = TupleDescAttr(slot->tts_tupleDescriptor, duckdb_output_index);
-			if (attr->attlen == -1) {
-				bool should_free = false;
-				Datum detoasted_value = DetoastPostgresDatum(
-				    reinterpret_cast<varlena *>(slot->tts_values[duckdb_output_index]), &should_free);
-				ConvertPostgresToDuckValue(attr->atttypid, detoasted_value, result,
-				                           scan_local_state.output_vector_size);
-				if (should_free) {
-					duckdb_free(reinterpret_cast<void *>(detoasted_value));
-				}
-			} else {
-				ConvertPostgresToDuckValue(attr->atttypid, slot->tts_values[duckdb_output_index], result,
-				                           scan_local_state.output_vector_size);
-			}
-		}
-	}
+	ConvertPostgresSlotToDuckRow(slot, output, scan_local_state.output_vector_size);
 
 	scan_local_state.output_vector_size++;
 	scan_global_state->total_row_count++;
-}
-
-/*
- * Returns true if the given type can be converted from a Postgres datum to a DuckDB value
- * without requiring any Postgres-specific functions or memory allocations (such as palloc).
- */
-static bool
-IsThreadSafeTypeForPostgresToDuckDB(Oid attr_type, duckdb::LogicalTypeId duckdb_type) {
-	if (duckdb_type == duckdb::LogicalTypeId::VARCHAR) {
-		return attr_type != JSONBOID;
-	}
-	if (duckdb_type == duckdb::LogicalTypeId::LIST || duckdb_type == duckdb::LogicalTypeId::BIT) {
-		return false;
-	}
-
-	return true;
-}
-
-/*
- * The values of a column of a batch of tuples that are stored out of line in a TOAST table, read on the main thread.
- */
-struct ToastFetchedValues {
-	ToastFetchedValues() : values() {
-	}
-
-	~ToastFetchedValues() {
-		for (auto value : values) {
-			if (value) {
-				duckdb_free(value);
-			}
-		}
-	}
-
-	ToastFetchedValues(const ToastFetchedValues &) = delete;
-	ToastFetchedValues &operator=(const ToastFetchedValues &) = delete;
-
-	void
-	FetchOnMainThread(TupleTableSlot **slots, int num_slots, int column) {
-		bool any_external = false;
-		for (int row = 0; row < num_slots && !any_external; row++) {
-			any_external = !slots[row]->tts_isnull[column] &&
-			               VARATT_IS_EXTERNAL_ONDISK(reinterpret_cast<varlena *>(slots[row]->tts_values[column]));
-		}
-		if (!any_external) {
-			return;
-		}
-
-		values.assign(num_slots, nullptr);
-		RunPostgresOnMainThread("ToastFetchDatum", [&]() {
-			for (int row = 0; row < num_slots; row++) {
-				auto value = reinterpret_cast<varlena *>(slots[row]->tts_values[column]);
-				if (!slots[row]->tts_isnull[column] && VARATT_IS_EXTERNAL_ONDISK(value)) {
-					values[row] = ToastFetchDatum(value);
-				}
-			}
-		});
-	}
-
-	// Returns the value of the row and gives up ownership of it, or nullptr if it was not read
-	varlena *
-	Take(int row) {
-		if (values.empty()) {
-			return nullptr;
-		}
-		return std::exchange(values[row], nullptr);
-	}
-
-	std::vector<varlena *> values;
-};
-
-/*
- * Insert batch of tuples into chunk. This function is thread-safe and is meant for multi-threaded scans.
- *
- * Columns of types whose conversion needs Postgres code, e.g. JSONB/LIST/VARBIT, are converted on the main thread
- * (see MainThreadDispatcher), using the Postgres memory context of the scan.
- */
-void
-InsertTuplesIntoChunk(duckdb::DataChunk &output, PostgresScanLocalState &scan_local_state, TupleTableSlot **slots,
-                      int num_slots) {
-	if (num_slots == 0) {
-		return;
-	}
-
-	auto scan_global_state = scan_local_state.global_state;
-	int natts = slots[0]->tts_tupleDescriptor->natts;
-	D_ASSERT(!scan_global_state->count_tuples_only);
-
-	for (int duckdb_output_index = 0; duckdb_output_index < natts; duckdb_output_index++) {
-		auto &result = output.data[duckdb_output_index];
-		auto attr = TupleDescAttr(slots[0]->tts_tupleDescriptor, duckdb_output_index);
-		bool is_safe_type = IsThreadSafeTypeForPostgresToDuckDB(attr->atttypid, result.GetType().id());
-
-		// Reading values that are stored out of line in a TOAST table runs Postgres code, so it happens on the main
-		// thread. Read those of the batch at once there, instead of one by one.
-		ToastFetchedValues fetched;
-		if (is_safe_type && attr->attlen == -1 && !MainThreadDispatcher::IsMainThread()) {
-			fetched.FetchOnMainThread(slots, num_slots, duckdb_output_index);
-		}
-
-		auto convert_column = [&]() {
-			for (int row = 0; row < num_slots; row++) {
-				if (slots[row]->tts_isnull[duckdb_output_index]) {
-					auto &array_mask = duckdb::FlatVector::ValidityMutable(result);
-					array_mask.SetInvalid(scan_local_state.output_vector_size + row);
-				} else {
-					if (attr->attlen == -1) {
-						bool should_free = false;
-						varlena *value = fetched.Take(row);
-						Datum detoasted_value =
-						    value ? DetoastFetchedDatum(value, &should_free)
-						          : DetoastPostgresDatum(
-						                reinterpret_cast<varlena *>(slots[row]->tts_values[duckdb_output_index]),
-						                &should_free);
-						ConvertPostgresToDuckValue(attr->atttypid, detoasted_value, result,
-						                           scan_local_state.output_vector_size + row);
-						if (should_free) {
-							duckdb_free(reinterpret_cast<void *>(detoasted_value));
-						}
-					} else {
-						ConvertPostgresToDuckValue(attr->atttypid, slots[row]->tts_values[duckdb_output_index], result,
-						                           scan_local_state.output_vector_size + row);
-					}
-				}
-			}
-		};
-
-		if (is_safe_type) {
-			convert_column();
-		} else {
-			RunPostgresOnMainThread("InsertTuplesIntoChunk", [&]() {
-				MemoryContext old_ctx = pg::MemoryContextSwitchTo(scan_global_state->duckdb_scan_memory_ctx);
-				convert_column();
-				pg::MemoryContextSwitchTo(old_ctx);
-				pg::MemoryContextReset(scan_global_state->duckdb_scan_memory_ctx);
-			});
-		}
-	}
-
-	scan_local_state.output_vector_size += num_slots;
-	scan_global_state->total_row_count += num_slots;
 }
 
 NumericVar

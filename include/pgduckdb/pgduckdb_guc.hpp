@@ -23,6 +23,7 @@ extern bool duckdb_autoload_known_extensions;
 extern bool duckdb_ieee_floating_point_ops;
 extern int duckdb_threads_for_postgres_scan;
 extern int duckdb_max_workers_per_postgres_scan;
+extern int duckdb_max_worker_batch_size;
 extern char *duckdb_postgres_role;
 extern char *duckdb_motherduck_session_hint;
 extern bool duckdb_force_motherduck_views;

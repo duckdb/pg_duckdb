@@ -11,6 +11,7 @@ extern "C" {
 #include "pgduckdb/pgduckdb_background_worker.hpp"
 #include "pgduckdb/pgduckdb_node.hpp"
 #include "pgduckdb/pgduckdb_xact.hpp"
+#include "pgduckdb/scan/postgres_worker_batch.hpp"
 
 extern "C" {
 
@@ -36,6 +37,7 @@ _PG_init(void) {
 	pgduckdb::InitGUCHooks();
 	DuckdbInitHooks();
 	DuckdbInitNode();
+	pgduckdb::InitWorkerBatchScan();
 	pgduckdb::InitBackgroundWorkersShmem();
 	pgduckdb::RegisterDuckdbXactCallback();
 }

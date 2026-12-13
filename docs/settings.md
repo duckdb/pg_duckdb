@@ -217,6 +217,14 @@ The maximum number of DuckDB threads used for a single Postgres scan. This setti
 - **Default**: `2`
 - **Access**: General
 
+### `duckdb.max_worker_batch_size`
+
+The PostgreSQL workers of a Postgres scan convert the rows to DuckDB's format and send them to the backend in batches of up to 2048 rows. A batch ends earlier once its values add up to about this size, as measured before converting them. Larger batches use more memory for tables with large values, and in benchmarks they were also slower, because a worker waits until the backend received a whole batch. A row that makes a batch reach this size still goes in that batch, so a batch can be larger than this by up to one row.
+
+- **Examples**: `'1MB'`, `'16MB'`
+- **Default**: `4MB`
+- **Access**: General
+
 ## MotherDuck
 
 ### `duckdb.force_motherduck_views`

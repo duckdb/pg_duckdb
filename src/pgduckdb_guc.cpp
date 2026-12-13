@@ -133,6 +133,7 @@ bool duckdb_convert_unsupported_numeric_to_double = false;
 bool duckdb_log_pg_explain = false;
 int duckdb_threads_for_postgres_scan = 2;
 int duckdb_max_workers_per_postgres_scan = 2;
+int duckdb_max_worker_batch_size = 4 * 1024; /* 4MB in kB */
 char *duckdb_motherduck_session_hint = strdup("");
 char *duckdb_postgres_role = strdup("");
 bool duckdb_force_motherduck_views = false;
@@ -182,6 +183,12 @@ InitGUC() {
 	DefineCustomVariable("duckdb.max_workers_per_postgres_scan",
 	                     "Maximum number of PostgreSQL workers used for a single Postgres scan",
 	                     &duckdb_max_workers_per_postgres_scan, 0, MAX_PARALLEL_WORKER_LIMIT);
+	// A worker ends a batch once it reaches this size, so a batch can be larger by up to one row. Batches larger than
+	// 1GB work too, because they are sent in several messages (see WORKER_BATCH_PIECE_SIZE), so the maximum only keeps
+	// people from setting it so high that a scan of large values uses a lot of memory.
+	DefineCustomVariable("duckdb.max_worker_batch_size",
+	                     "Maximum size of a batch of rows that a Postgres worker sends for a Postgres scan",
+	                     &duckdb_max_worker_batch_size, 64, 512 * 1024, PGC_USERSET, GUC_UNIT_KB);
 
 	DefineCustomVariable("duckdb.postgres_role",
 	                     "Which postgres role should be allowed to use DuckDB execution, use the secrets and create "
