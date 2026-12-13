@@ -59,7 +59,9 @@ BEGIN
     FOR i IN 1..3 LOOP
         CREATE MATERIALIZED VIEW cached_matview AS SELECT * FROM duckdb.query('SELECT 42 AS answer');
         SELECT count(*) INTO n FROM cached_matview;
-        RAISE NOTICE 'materialized view %: % rows, defined as %', i, n, pg_get_viewdef('cached_matview'::regclass);
+        -- Only the FROM clause, the rest depends on the Postgres version
+        RAISE NOTICE 'materialized view %: % rows, selected %', i, n,
+            substring(pg_get_viewdef('cached_matview'::regclass) from 'FROM .*');
         DROP MATERIALIZED VIEW cached_matview;
     END LOOP;
 END
