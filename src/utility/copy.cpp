@@ -4,6 +4,7 @@
 
 #include "pgduckdb/pgduckdb_guc.hpp"
 #include "pgduckdb/pgduckdb_metadata_cache.hpp"
+#include "pgduckdb/pgduckdb_foreign_tables.hpp"
 #include "pgduckdb/pgduckdb_hooks.hpp"
 
 extern "C" {
@@ -253,12 +254,28 @@ MatchesURIScheme(const char *str) {
 
 #define StringOneOf(str, compare_to) StringOneOfInternal(str, compare_to, lengthof(compare_to))
 
+/*
+ * Opens the relation of the COPY, or returns nullptr if it does not exist and
+ * missing_ok is set. Other extensions can handle a COPY of names that are not
+ * relations, e.g. Citus uses COPY "1_1" FROM STDIN WITH (format result) for
+ * its intermediate results, so we must not error out for those. If no one
+ * handles it, Postgres reports the missing relation itself.
+ */
+static Relation
+OpenCopyRelation(CopyStmt *stmt, bool missing_ok) {
+	Oid relid = RangeVarGetRelid(stmt->relation, AccessShareLock, missing_ok);
+	return OidIsValid(relid) ? table_open(relid, NoLock) : nullptr;
+}
+
 static bool
 IsAllowedStatement(CopyStmt *stmt, bool throw_error = false) {
 	int elevel = throw_error ? ERROR : DEBUG4;
 
 	if (stmt->relation) {
-		Relation rel = table_openrv(stmt->relation, AccessShareLock);
+		Relation rel = OpenCopyRelation(stmt, !throw_error);
+		if (!rel) {
+			return false;
+		}
 		bool is_duckdb_table = pgduckdb::IsDuckdbTable(rel);
 		bool is_catalog_table = pgduckdb::IsCatalogTable(rel);
 		table_close(rel, NoLock);
@@ -359,7 +376,10 @@ NeedsDuckdbExecution(CopyStmt *stmt) {
 		 * table. For COPY ... TO this is not the case, because we can use
 		 * Postgres its COPY implementation on duckdb tables.
 		 */
-		Relation rel = table_openrv(stmt->relation, AccessShareLock);
+		Relation rel = OpenCopyRelation(stmt, true);
+		if (!rel) {
+			return false;
+		}
 		bool is_duckdb_table = pgduckdb::IsDuckdbTable(rel);
 		table_close(rel, NoLock);
 		/* We do support duckdb tables */
@@ -368,9 +388,49 @@ NeedsDuckdbExecution(CopyStmt *stmt) {
 	return false;
 }
 
+/*
+ * Neither Postgres nor DuckDB can copy from a DuckDB foreign table: Postgres
+ * does not read foreign tables in COPY, and for DuckDB the table does not
+ * exist. Both can copy the result of a query though, so
+ *
+ *   COPY foreign_table (a, b) TO ...
+ *
+ * is changed into
+ *
+ *   COPY (SELECT a, b FROM foreign_table) TO ...
+ */
+static void
+CopyForeignTableAsQuery(CopyStmt *copy_stmt) {
+	if (copy_stmt->relation == nullptr || copy_stmt->is_from) {
+		return;
+	}
+
+	Oid relid = RangeVarGetRelid(copy_stmt->relation, AccessShareLock, true);
+	if (!pgduckdb::pgduckdb_is_foreign_relation(relid)) {
+		return;
+	}
+
+	StringInfoData select_query;
+	initStringInfo(&select_query);
+	appendStringInfoString(&select_query, "SELECT ");
+	if (copy_stmt->attlist == NIL) {
+		appendStringInfoChar(&select_query, '*');
+	} else {
+		appendStringInfoString(&select_query, CommaSeparatedQuotedList(copy_stmt->attlist));
+	}
+	appendStringInfo(&select_query, " FROM %s",
+	                 quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid)));
+
+	RawStmt *raw_stmt = linitial_node(RawStmt, raw_parser(select_query.data, RAW_PARSE_DEFAULT));
+	copy_stmt->query = raw_stmt->stmt;
+	copy_stmt->relation = nullptr;
+	copy_stmt->attlist = NIL;
+}
+
 const char *
 MakeDuckdbCopyQuery(PlannedStmt *pstmt, const char *query_string, struct QueryEnvironment *query_env) {
 	CopyStmt *copy_stmt = (CopyStmt *)pstmt->utilityStmt;
+	CopyForeignTableAsQuery(copy_stmt);
 	bool needs_duckdb_execution = NeedsDuckdbExecution(copy_stmt);
 
 	if (needs_duckdb_execution) {
@@ -386,10 +446,12 @@ MakeDuckdbCopyQuery(PlannedStmt *pstmt, const char *query_string, struct QueryEn
 			 * creating a SELECT * query on the duckdb table, because COPY from
 			 * a duckdb query works fine.
 			 */
-			Relation rel = table_openrv(copy_stmt->relation, AccessShareLock);
-			bool is_duckdb_table = pgduckdb::IsDuckdbTable(rel);
-			Oid relid = RelationGetRelid(rel);
-			table_close(rel, NoLock);
+			Relation rel = OpenCopyRelation(copy_stmt, true);
+			bool is_duckdb_table = rel && pgduckdb::IsDuckdbTable(rel);
+			Oid relid = rel ? RelationGetRelid(rel) : InvalidOid;
+			if (rel) {
+				table_close(rel, NoLock);
+			}
 			if (is_duckdb_table) {
 				char *select_query = psprintf(
 				    "SELECT * FROM %s", quote_qualified_identifier(get_namespace_name_or_temp(get_rel_namespace(relid)),

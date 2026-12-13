@@ -1,0 +1,451 @@
+-- DuckDB does not always derive the same type for a result column as Postgres
+-- does for the same query, e.g. length(text) is a BIGINT in DuckDB and an
+-- integer in Postgres (#1161). The result columns of a query should have the
+-- types that Postgres derived, also when DuckDB executes it.
+CREATE TABLE result_types (
+    id int,
+    s text,
+    vc varchar(10),
+    c5 char(5),
+    cc text COLLATE "C",
+    f4 real,
+    d date,
+    ts timestamp,
+    ts2 timestamp(2),
+    arr int[],
+    j jsonb
+);
+INSERT INTO result_types VALUES
+    (1, 'abc', 'abc', 'abc', 'abc', 1.5, '2024-01-02', '2024-01-02 03:04:05', '2024-01-02 03:04:05.678', '{1,2}', '{"a": 1}'),
+    (2, 'žluťoučký', 'žluť', 'žluť', 'žluť', 2.5, '2024-02-03', '2024-02-03 04:05:06', '2024-02-03 04:05:06.123', '{3}', '[]'),
+    (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+    (4, '', '', '', '', 0, '2020-01-01', '2020-01-01 00:00:00', '2020-01-01 00:00:00', '{4,5,6}', 'null');
+-- Compare the native result with the DuckDB result for the same query.
+SET duckdb.force_execution = false;
+SELECT id, length(s) AS len FROM result_types ORDER BY id;
+ id | len 
+----+-----
+  1 |   3
+  2 |   9
+  3 |    
+  4 |   0
+(4 rows)
+
+CREATE TABLE result_types_postgres AS
+SELECT id,
+       length(s) AS length,
+       strpos(s, 'b') AS strpos,
+       array_length(arr, 1) AS array_length,
+       cardinality(arr) AS cardinality,
+       d - d AS date_diff,
+       extract(year FROM ts) AS extract,
+       date_part('year', ts) AS date_part,
+       sign(id) AS sign,
+       sum(id) OVER () AS sum_int,
+       sum(f4) OVER () AS sum_real,
+       avg(id) OVER () AS avg_int,
+       ntile(2) OVER (ORDER BY id) AS ntile,
+       NULL AS null_const,
+       vc,
+       c5,
+       cc,
+       ts2,
+       j,
+       ARRAY[vc, s] AS vc_array,
+       s::varchar(3) AS varchar_cast,
+       s::char(4) AS char_cast,
+       ts::timestamp(1) AS timestamp_cast
+FROM result_types;
+SET duckdb.force_execution = true;
+SELECT id, length(s) AS len FROM result_types ORDER BY id;
+ id | len 
+----+-----
+  1 |   3
+  2 |   9
+  3 |    
+  4 |   0
+(4 rows)
+
+CREATE TABLE result_types_duckdb AS
+SELECT id,
+       length(s) AS length,
+       strpos(s, 'b') AS strpos,
+       array_length(arr, 1) AS array_length,
+       cardinality(arr) AS cardinality,
+       d - d AS date_diff,
+       extract(year FROM ts) AS extract,
+       date_part('year', ts) AS date_part,
+       sign(id) AS sign,
+       sum(id) OVER () AS sum_int,
+       sum(f4) OVER () AS sum_real,
+       avg(id) OVER () AS avg_int,
+       ntile(2) OVER (ORDER BY id) AS ntile,
+       NULL AS null_const,
+       vc,
+       c5,
+       cc,
+       ts2,
+       j,
+       ARRAY[vc, s] AS vc_array,
+       s::varchar(3) AS varchar_cast,
+       s::char(4) AS char_cast,
+       ts::timestamp(1) AS timestamp_cast
+FROM result_types;
+-- The columns have the same type, type modifier and collation
+SET duckdb.force_execution = false;
+SELECT p.attname,
+       format_type(p.atttypid, p.atttypmod) AS postgres_type,
+       format_type(d.atttypid, d.atttypmod) AS duckdb_type,
+       p.attcollation::regcollation AS postgres_collation,
+       d.attcollation::regcollation AS duckdb_collation
+FROM pg_attribute p JOIN pg_attribute d USING (attnum)
+WHERE p.attrelid = 'result_types_postgres'::regclass AND d.attrelid = 'result_types_duckdb'::regclass AND attnum > 0
+ORDER BY attnum;
+    attname     |         postgres_type          |          duckdb_type           | postgres_collation | duckdb_collation 
+----------------+--------------------------------+--------------------------------+--------------------+------------------
+ id             | integer                        | integer                        | -                  | -
+ length         | integer                        | integer                        | -                  | -
+ strpos         | integer                        | integer                        | -                  | -
+ array_length   | integer                        | integer                        | -                  | -
+ cardinality    | integer                        | integer                        | -                  | -
+ date_diff      | integer                        | integer                        | -                  | -
+ extract        | numeric                        | numeric                        | -                  | -
+ date_part      | double precision               | double precision               | -                  | -
+ sign           | double precision               | double precision               | -                  | -
+ sum_int        | bigint                         | bigint                         | -                  | -
+ sum_real       | real                           | real                           | -                  | -
+ avg_int        | numeric                        | numeric                        | -                  | -
+ ntile          | integer                        | integer                        | -                  | -
+ null_const     | text                           | text                           | "default"          | "default"
+ vc             | character varying(10)          | character varying(10)          | "default"          | "default"
+ c5             | character(5)                   | character(5)                   | "default"          | "default"
+ cc             | text                           | text                           | "C"                | "C"
+ ts2            | timestamp(2) without time zone | timestamp(2) without time zone | -                  | -
+ j              | jsonb                          | jsonb                          | -                  | -
+ vc_array       | character varying[]            | character varying[]            | "default"          | "default"
+ varchar_cast   | character varying(3)           | character varying(3)           | "default"          | "default"
+ char_cast      | character(4)                   | character(4)                   | "default"          | "default"
+ timestamp_cast | timestamp(1) without time zone | timestamp(1) without time zone | -                  | -
+(23 rows)
+
+-- And the same values, apart from the average that DuckDB calculates as a
+-- DOUBLE. A char(n) is padded, and the result of a cast to varchar(n) is
+-- truncated.
+\x on
+SELECT * FROM result_types_postgres ORDER BY id;
+-[ RECORD 1 ]--+----------------------------
+id             | 1
+length         | 3
+strpos         | 2
+array_length   | 2
+cardinality    | 2
+date_diff      | 0
+extract        | 2024
+date_part      | 2024
+sign           | 1
+sum_int        | 10
+sum_real       | 4
+avg_int        | 2.5000000000000000
+ntile          | 1
+null_const     | 
+vc             | abc
+c5             | abc  
+cc             | abc
+ts2            | Tue Jan 02 03:04:05.68 2024
+j              | {"a": 1}
+vc_array       | {abc,abc}
+varchar_cast   | abc
+char_cast      | abc 
+timestamp_cast | Tue Jan 02 03:04:05 2024
+-[ RECORD 2 ]--+----------------------------
+id             | 2
+length         | 9
+strpos         | 0
+array_length   | 1
+cardinality    | 1
+date_diff      | 0
+extract        | 2024
+date_part      | 2024
+sign           | 1
+sum_int        | 10
+sum_real       | 4
+avg_int        | 2.5000000000000000
+ntile          | 1
+null_const     | 
+vc             | žluť
+c5             | žluť 
+cc             | žluť
+ts2            | Sat Feb 03 04:05:06.12 2024
+j              | []
+vc_array       | {žluť,žluťoučký}
+varchar_cast   | žlu
+char_cast      | žluť
+timestamp_cast | Sat Feb 03 04:05:06 2024
+-[ RECORD 3 ]--+----------------------------
+id             | 3
+length         | 
+strpos         | 
+array_length   | 
+cardinality    | 
+date_diff      | 
+extract        | 
+date_part      | 
+sign           | 1
+sum_int        | 10
+sum_real       | 4
+avg_int        | 2.5000000000000000
+ntile          | 2
+null_const     | 
+vc             | 
+c5             | 
+cc             | 
+ts2            | 
+j              | 
+vc_array       | {NULL,NULL}
+varchar_cast   | 
+char_cast      | 
+timestamp_cast | 
+-[ RECORD 4 ]--+----------------------------
+id             | 4
+length         | 0
+strpos         | 0
+array_length   | 3
+cardinality    | 3
+date_diff      | 0
+extract        | 2020
+date_part      | 2020
+sign           | 1
+sum_int        | 10
+sum_real       | 4
+avg_int        | 2.5000000000000000
+ntile          | 2
+null_const     | 
+vc             | 
+c5             |      
+cc             | 
+ts2            | Wed Jan 01 00:00:00 2020
+j              | null
+vc_array       | {"",""}
+varchar_cast   | 
+char_cast      |     
+timestamp_cast | Wed Jan 01 00:00:00 2020
+
+SELECT * FROM result_types_duckdb ORDER BY id;
+-[ RECORD 1 ]--+----------------------------
+id             | 1
+length         | 3
+strpos         | 2
+array_length   | 2
+cardinality    | 2
+date_diff      | 0
+extract        | 2024
+date_part      | 2024
+sign           | 1
+sum_int        | 10
+sum_real       | 4
+avg_int        | 2.5
+ntile          | 1
+null_const     | 
+vc             | abc
+c5             | abc  
+cc             | abc
+ts2            | Tue Jan 02 03:04:05.68 2024
+j              | {"a": 1}
+vc_array       | {abc,abc}
+varchar_cast   | abc
+char_cast      | abc 
+timestamp_cast | Tue Jan 02 03:04:05 2024
+-[ RECORD 2 ]--+----------------------------
+id             | 2
+length         | 9
+strpos         | 0
+array_length   | 1
+cardinality    | 1
+date_diff      | 0
+extract        | 2024
+date_part      | 2024
+sign           | 1
+sum_int        | 10
+sum_real       | 4
+avg_int        | 2.5
+ntile          | 1
+null_const     | 
+vc             | žluť
+c5             | žluť 
+cc             | žluť
+ts2            | Sat Feb 03 04:05:06.12 2024
+j              | []
+vc_array       | {žluť,žluťoučký}
+varchar_cast   | žlu
+char_cast      | žluť
+timestamp_cast | Sat Feb 03 04:05:06 2024
+-[ RECORD 3 ]--+----------------------------
+id             | 3
+length         | 
+strpos         | 
+array_length   | 
+cardinality    | 
+date_diff      | 
+extract        | 
+date_part      | 
+sign           | 1
+sum_int        | 10
+sum_real       | 4
+avg_int        | 2.5
+ntile          | 2
+null_const     | 
+vc             | 
+c5             | 
+cc             | 
+ts2            | 
+j              | 
+vc_array       | {NULL,NULL}
+varchar_cast   | 
+char_cast      | 
+timestamp_cast | 
+-[ RECORD 4 ]--+----------------------------
+id             | 4
+length         | 0
+strpos         | 0
+array_length   | 3
+cardinality    | 3
+date_diff      | 0
+extract        | 2020
+date_part      | 2020
+sign           | 1
+sum_int        | 10
+sum_real       | 4
+avg_int        | 2.5
+ntile          | 2
+null_const     | 
+vc             | 
+c5             |      
+cc             | 
+ts2            | Wed Jan 01 00:00:00 2020
+j              | null
+vc_array       | {"",""}
+varchar_cast   | 
+char_cast      |     
+timestamp_cast | Wed Jan 01 00:00:00 2020
+
+\x off
+SELECT id, octet_length(c5) AS c5, octet_length(char_cast) AS char_cast FROM result_types_postgres ORDER BY id;
+ id | c5 | char_cast 
+----+----+-----------
+  1 |  5 |         4
+  2 |  7 |         6
+  3 |    |          
+  4 |  5 |         4
+(4 rows)
+
+SELECT id, octet_length(c5) AS c5, octet_length(char_cast) AS char_cast FROM result_types_duckdb ORDER BY id;
+ id | c5 | char_cast 
+----+----+-----------
+  1 |  5 |         4
+  2 |  7 |         6
+  3 |    |          
+  4 |  5 |         4
+(4 rows)
+
+DROP TABLE result_types_postgres, result_types_duckdb;
+SET duckdb.force_execution = true;
+-- Postgres checks the result types of a prepared statement when it executes it
+PREPARE result_types_stmt AS
+SELECT id, length(s) AS length, sum(id) OVER () AS sum_int, avg(id) OVER () AS avg_int, vc, c5, ts2, j
+FROM result_types ORDER BY id;
+EXECUTE result_types_stmt;
+ id | length | sum_int | avg_int |  vc  |  c5   |             ts2             |    j     
+----+--------+---------+---------+------+-------+-----------------------------+----------
+  1 |      3 |      10 |     2.5 | abc  | abc   | Tue Jan 02 03:04:05.68 2024 | {"a": 1}
+  2 |      9 |      10 |     2.5 | žluť | žluť  | Sat Feb 03 04:05:06.12 2024 | []
+  3 |        |      10 |     2.5 |      |       |                             | 
+  4 |      0 |      10 |     2.5 |      |       | Wed Jan 01 00:00:00 2020    | null
+(4 rows)
+
+DEALLOCATE result_types_stmt;
+-- Columns that are not part of the result don't matter
+SELECT length(s) AS len FROM result_types ORDER BY id DESC, length(vc);
+ len 
+-----
+   0
+    
+   9
+   3
+(4 rows)
+
+SELECT length(s) AS len, count(*) FROM result_types GROUP BY length(s) HAVING sum(id) > 1 ORDER BY 1;
+ len | count 
+-----+-------
+   0 |     1
+   9 |     1
+     |     1
+(3 rows)
+
+-- A cursor
+BEGIN;
+DECLARE result_types_cursor SCROLL CURSOR FOR SELECT id, length(s) AS len, c5 FROM result_types ORDER BY id;
+FETCH 2 FROM result_types_cursor;
+ id | len |  c5   
+----+-----+-------
+  1 |   3 | abc  
+  2 |   9 | žluť 
+(2 rows)
+
+FETCH BACKWARD 1 FROM result_types_cursor;
+ id | len |  c5   
+----+-----+-------
+  1 |   3 | abc  
+(1 row)
+
+COMMIT;
+-- A floating point number keeps all its digits when Postgres expects a numeric
+SELECT avg(x) AS avg_int, sum(x) / 7.0 AS numeric_division FROM (SELECT id + 1 AS x FROM result_types WHERE id < 4) t;
+ avg_int |  numeric_division  
+---------+--------------------
+       3 | 1.2857142857142858
+(1 row)
+
+-- DuckDB only knows the types of the columns of a duckdb.row, and of the
+-- result of pg_typeof()
+SELECT * FROM duckdb.query($$ SELECT length('abc') AS len, 'abc' AS s $$);
+ len |  s  
+-----+-----
+   3 | abc
+(1 row)
+
+SELECT r['len'], length(r['s']::text) AS length FROM duckdb.query($$ SELECT length('abc') AS len, 'abc' AS s $$) r;
+ len | length 
+-----+--------
+   3 |      3
+(1 row)
+
+SELECT pg_typeof(length(s)), pg_typeof(sum(id)) FROM result_types GROUP BY s ORDER BY s LIMIT 1;
+ pg_typeof | pg_typeof 
+-----------+-----------
+ bigint    | hugeint
+(1 row)
+
+-- A DuckDB table gets the types that DuckDB derived
+CREATE TEMP TABLE result_types_duckdb_table USING duckdb AS
+SELECT length(s) AS length, vc, c5, j FROM result_types;
+SELECT r['column_name'], r['column_type'] FROM duckdb.query($$ DESCRIBE pg_temp.result_types_duckdb_table $$) r;
+ column_name | column_type 
+-------------+-------------
+ length      | BIGINT
+ vc          | VARCHAR
+ c5          | VARCHAR
+ j           | JSON
+(4 rows)
+
+SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute
+WHERE attrelid = 'result_types_duckdb_table'::regclass AND attnum > 0 ORDER BY attnum;
+ attname | format_type 
+---------+-------------
+ length  | bigint
+ vc      | text
+ c5      | text
+ j       | json
+(4 rows)
+
+DROP TABLE result_types_duckdb_table;
+DROP TABLE result_types;

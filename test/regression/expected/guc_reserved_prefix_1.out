@@ -1,0 +1,7 @@
+-- The "duckdb" prefix is reserved with MarkGUCPrefixReserved(), so settings
+-- with that prefix that pg_duckdb does not define are rejected. That function
+-- was added in PG15, on PG14 such settings are still accepted as placeholders,
+-- so this whole test only applies to newer versions.
+SELECT current_setting('server_version_num')::int < 150000 AS pg14 \gset
+\if :pg14
+\q

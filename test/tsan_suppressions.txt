@@ -1,0 +1,14 @@
+# ThreadSanitizer suppressions for the test-sanitizers CI job (TSAN_OPTIONS=suppressions=...).
+
+# The tests download prebuilt extensions from the DuckDB extension repository. They aren't instrumented, so
+# TSan can't see their synchronization, and reports races on memory that they pass between their threads.
+race:delta.duckdb_extension
+race:vortex.duckdb_extension
+race:aws.duckdb_extension
+# The MotherDuck tests load the prebuilt MotherDuck extension, whose gRPC event engine threads (and its bundled
+# OpenSSL) share memory the same way. The version in the name of motherduck_impl changes with each release. These
+# don't match pg_duckdb code that has motherduck in its names.
+race:motherduck.duckdb_extension
+race:motherduck_impl.
+# The AWS SDK doesn't join its event loop cleanup thread before the process exits
+thread:aws.duckdb_extension

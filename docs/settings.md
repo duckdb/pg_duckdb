@@ -2,6 +2,21 @@
 
 `pg_duckdb` settings are configured in the `postgresql.conf` file. Many of these settings are used to configure specific [DuckDB settings](https://duckdb.org/docs/configuration/overview.html). If there's a setting from DuckDB that you'd like to see added, please open an issue or pull request.
 
+The `duckdb.` prefix is reserved for `pg_duckdb`. On PostgreSQL 15 and newer, a setting with this prefix that `pg_duckdb` does not define, e.g. a misspelled one or one that was removed in an earlier release, is rejected instead of being silently accepted and ignored:
+
+```sql
+SET duckdb.force_exection = true;
+-- ERROR:  invalid configuration parameter name "duckdb.force_exection"
+-- DETAIL:  "duckdb" is a reserved prefix.
+```
+
+Before upgrading from a `pg_duckdb` version that accepted such settings, check where they may be left over:
+
+- In `postgresql.conf` (or set with `ALTER SYSTEM`) they do not prevent the server from starting: they are dropped with a warning in the server log, and reported again as an error on every configuration reload, while other changes are still applied.
+- Connections that pass them in the startup options, e.g. `options='-c duckdb.<name>=<value>'`, are rejected.
+
+On PostgreSQL 14 such settings are still accepted and have no effect. Only those in `postgresql.conf` are reported, with a warning in the server log when the server starts.
+
 ## General
 
 ### `duckdb.force_execution`
@@ -20,6 +35,32 @@ Sets the default collation to use for DuckDB string operations and sorting. This
 - **Default**: `""` (empty - uses DuckDB default)
 - **Access**: Superuser-only
 
+### `duckdb.ieee_floating_point_ops`
+
+Determines what floating point operations without a finite result do under DuckDB execution, and is passed to DuckDB's setting of the same name. Unlike in DuckDB, it is off by default, because that is how PostgreSQL behaves:
+
+| Query | `false` (default), like PostgreSQL | `true`, like DuckDB |
+|---|---|---|
+| `SELECT x / y` (`double precision`, `y` is `0`) | error: division by zero | `Infinity` |
+| `SELECT ln(0::float8)` | error | `-Infinity` |
+| `SELECT sqrt(-1::float8)` | error | `NaN` |
+
+This covers the division, `sqrt`, `ln`, `log`, `power` of zero with a negative exponent, and the trigonometric functions. It also covers the division of `numeric` values, which DuckDB divides as `double precision`. Operations on `Infinity` and `NaN` values, like `'Infinity'::float8 + 1`, have the same result with both values of the setting. Two cases are not covered and return a value with both of them, while PostgreSQL raises an error: an overflow in `exp` returns `Infinity`, and `power` with a negative base and a non-integer exponent returns `NaN`. In the other direction, `cot(0)` and a division of `NaN` by zero raise an error when the setting is off, while PostgreSQL returns `Infinity` and `NaN`.
+
+When the setting is off, some queries that guard an operation against such an input fail in DuckDB, while they succeed in PostgreSQL. DuckDB evaluates the argument of an aggregate before its `FILTER` clause, and both sides of `AND` and `OR` in a result column:
+
+```sql
+SELECT sum(x / y) FILTER (WHERE y <> 0) FROM t;  -- fails if y is 0 in some row
+SELECT y <> 0 AND x / y > 1 FROM t;              -- fails if y is 0 in some row
+```
+
+A guard in `WHERE` or `HAVING`, a `CASE` expression, or `nullif` works like in PostgreSQL, e.g. `sum(CASE WHEN y <> 0 THEN x / y END)` or `x / nullif(y, 0)`. The division of integers always raises an error on a division by zero, the setting does not change that.
+
+Like other settings that are passed to DuckDB, it cannot be changed after DuckDB has been initialized in the session. Set it in `postgresql.conf`, with `ALTER ROLE ... SET` or `ALTER DATABASE ... SET`, or at the start of the session. To change it later, reset the DuckDB instance with `CALL duckdb.recycle_ddb()` first.
+
+- **Default**: `false`
+- **Access**: General
+
 ## Security
 
 ### `duckdb.postgres_role`
@@ -32,6 +73,8 @@ Specifies the Postgres role that is allowed to use DuckDB execution, manage secr
 ### `duckdb.disabled_filesystems`
 
 Disables specific file systems, preventing access for all users, including superusers. For non-superusers who are not members of both the `pg_read_server_files` and `pg_write_server_files` roles, the `LocalFileSystem` is always disabled. If you add `LocalFileSystem` to this setting, superusers will also be unable to access the local file system through DuckDB.
+
+The system CA certificate bundles that `httpfs` uses to verify `https://` and `s3://` connections stay readable when `LocalFileSystem` is disabled: they are served read-only by `PgDuckDBCACertificateFileSystem`, which only handles those exact paths (`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/ca-bundle.pem` and `/etc/ssl/cert.pem`). Add `PgDuckDBCACertificateFileSystem` to this setting to disable it as well, which makes TLS connections that verify the server certificate fail for those users.
 
 - **Default**: `""`
 - **Access**: Superuser-only
@@ -53,6 +96,19 @@ Determines whether known extensions are allowed to be automatically loaded when 
 ### `duckdb.allow_community_extensions`
 
 Determines whether community extensions can be installed.
+
+- **Default**: `false`
+- **Access**: Superuser-only
+
+### `duckdb.allow_unredacted_secrets`
+
+Allows showing unredacted secrets, and is passed to DuckDB's setting of the same name. When enabled:
+
+- DuckDB allows `duckdb_secrets(redact := false)`, which shows the secret values.
+- pg_duckdb writes statements to the server log as is. By default it redacts statements that may contain secrets, see [Secrets in logs and query statistics](secrets.md#secrets-in-logs-and-query-statistics).
+- pg_duckdb no longer hides `CREATE/ALTER USER MAPPING` statements for `duckdb` servers and `CALL duckdb.enable_motherduck(...)` from `pg_stat_statements`, so it records them with their secrets.
+
+Like other settings that are passed to DuckDB, it cannot be changed after DuckDB has been initialized in the session.
 
 - **Default**: `false`
 - **Access**: Superuser-only
@@ -102,6 +158,16 @@ Sets the azure_transport_option_type for DuckDB Azure extension. Can be used to 
 
 Since any connection that uses DuckDB will have its own DuckDB instance, these settings are per-connection. When using `pg_duckdb` in many concurrent connections, it can be a good idea to set some of these more conservatively than their defaults.
 
+A query that runs in DuckDB can use three kinds of threads and processes, and each of them has its own limit:
+
+| Kind | Setting | Used for |
+| :--- | :--- | :--- |
+| DuckDB worker threads | `duckdb.threads` | Executing the query: scans, joins, aggregations, sorts. |
+| DuckDB asynchronous I/O threads | `duckdb.async_threads` | Reading and writing files in the background, e.g. reading ahead in Parquet files or writing the output of `COPY ... TO`. |
+| PostgreSQL scan workers | `duckdb.max_workers_per_postgres_scan` | Reading a Postgres table for DuckDB. These are Postgres parallel worker processes, not threads. |
+
+The DuckDB threads of both kinds live in the Postgres backend process of the connection. All of them are started when the connection uses DuckDB for the first time, and they stay until the connection is closed or `duckdb.recycle_ddb()` is called, whether or not they have work to do. The PostgreSQL scan workers are started for a single scan and stop when it ends.
+
 ### `duckdb.max_memory` / `duckdb.memory_limit`
 
 The maximum memory DuckDB can use within a single Postgres connection, comparable to Postgres's `work_mem` setting. The value is specified in megabytes. When set to 0, this will use DuckDB's default, which is 80% of RAM.
@@ -112,7 +178,27 @@ The maximum memory DuckDB can use within a single Postgres connection, comparabl
 
 ### `duckdb.threads` / `duckdb.worker_threads`
 
-The maximum number of DuckDB threads per Postgres connection. A value of `-1` uses DuckDB's default, which is the number of CPU cores on the machine.
+The maximum number of DuckDB worker threads per Postgres connection. A value of `-1` uses DuckDB's default, which is the number of CPU cores on the machine.
+
+This setting does not limit the asynchronous I/O threads, see `duckdb.async_threads`.
+
+- **Default**: `-1`
+- **Access**: Superuser-only
+
+### `duckdb.async_threads`
+
+The number of DuckDB asynchronous I/O threads per Postgres connection. DuckDB uses them for file I/O that it does in the background, in addition to the worker threads that `duckdb.threads` controls.
+
+A value of `-1` uses DuckDB's default, which is four times the number of CPU cores on the machine, with a maximum of 256. That default does not depend on `duckdb.threads`: on a machine with 16 CPU cores, a connection with `duckdb.threads = 2` still starts 64 asynchronous I/O threads. So to limit the number of threads of a connection, set both:
+
+```ini
+duckdb.threads = 4
+duckdb.async_threads = 8
+```
+
+A value of `0` disables the pool. DuckDB then does all file I/O on the threads that run the query, without reading ahead.
+
+Like `duckdb.threads`, this setting cannot be changed after DuckDB has been initialized in the connection. Set it in `postgresql.conf`, with `ALTER ROLE ... SET` or `ALTER DATABASE ... SET`, or at the start of the session. To change it later, call `duckdb.recycle_ddb()` first.
 
 - **Default**: `-1`
 - **Access**: Superuser-only
@@ -182,7 +268,7 @@ Sets the directory where DuckDB writes temporary files. By default, DuckDB uses 
 - **Default**: `"DataDir/pg_duckdb/temp"`
 - **Access**: Superuser-only
 
-### `duckdb.max_temp_directory_size` / `duckdb.max_temporary_directory_size`
+### `duckdb.max_temp_directory_size`
 
 The maximum amount of data that can be stored in DuckDB's temporary directory. This setting helps prevent runaway queries from consuming all available disk space. When set to an empty string, no limit is enforced.
 
