@@ -176,6 +176,29 @@ def test_copy_to_stdout(cur: Cursor):
             pass
 
 
+def test_copy_to_stdout_shadowed_table(cur: Cursor, default_db_name):
+    """COPY of a DuckDB table copies the table that the statement names
+
+    Such a COPY is changed into a COPY of a query on the table. That query
+    should not depend on the search_path, which can put another table with the
+    same name first, or not contain the schema of the table at all.
+    """
+    # The schema of the test is the first one in the search_path
+    cur.sql("CREATE TABLE shadowed (id INT, name TEXT)")
+    cur.sql("INSERT INTO shadowed VALUES (100, 'Postgres')")
+    cur.sql("CREATE TEMP TABLE shadowed (id INT, name TEXT) USING duckdb")
+    cur.sql("INSERT INTO pg_temp.shadowed VALUES (1, 'Alice'), (2, 'Bob')")
+
+    for search_path in [f"{default_db_name}, pg_temp", "''"]:
+        cur.sql(f"SET search_path = {search_path}")
+        with cur.copy("COPY pg_temp.shadowed TO STDOUT") as copy:
+            assert list(copy.rows()) == [("1", "Alice"), ("2", "Bob")]
+
+    cur.sql(f"SET search_path = {default_db_name}, pg_temp")
+    with cur.copy("COPY shadowed TO STDOUT") as copy:
+        assert list(copy.rows()) == [("100", "Postgres")]
+
+
 def test_copy_cached_statement(cur: Cursor, tmp_path: Path):
     """A COPY statement from a cached plan can be executed again
 
