@@ -179,6 +179,15 @@ DuckDBManager::InitializeDatabase() {
 		SET_DUCKDB_OPTION(threads);
 	}
 
+	/*
+	 * DuckDB starts the threads of its asynchronous I/O pool together with the regular worker threads when the
+	 * instance is created. The size of that pool does not depend on the "threads" option: it defaults to four times
+	 * the number of CPU cores. Zero is a valid value here: DuckDB then does the I/O on the threads that run the query.
+	 */
+	if (duckdb_async_threads > -1) {
+		SET_DUCKDB_OPTION(async_threads);
+	}
+
 	std::string connection_string;
 
 	/*

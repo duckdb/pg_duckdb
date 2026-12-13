@@ -1,0 +1,111 @@
+-- duckdb.async_threads is passed to the DuckDB setting async_threads when the
+-- DuckDB instance of the backend is created (#1156)
+-- By default DuckDB chooses the size of its asynchronous I/O pool, which
+-- depends on the number of CPU cores
+SHOW duckdb.async_threads;
+ duckdb.async_threads 
+----------------------
+ -1
+(1 row)
+
+SELECT * FROM duckdb.query($$ SELECT current_setting('async_threads') > 0 AS default_is_positive $$);
+ default_is_positive 
+---------------------
+ t
+(1 row)
+
+-- The threads of the pool are started together with the DuckDB instance, so
+-- like duckdb.threads it can't be changed after that
+SET duckdb.async_threads = 3;
+ERROR:  Cannot set this variable after DuckDB has been initialized. Reconnect to Postgres or use `duckdb.recycle_ddb()` to reset the DuckDB instance.
+CALL duckdb.recycle_ddb();
+SET duckdb.async_threads = 3;
+SELECT * FROM duckdb.query($$ SELECT current_setting('async_threads') AS async_threads $$);
+ async_threads 
+---------------
+             3
+(1 row)
+
+-- The two pools are sized independently
+CALL duckdb.recycle_ddb();
+SET duckdb.threads = 2;
+SET duckdb.async_threads = 5;
+SELECT * FROM duckdb.query($$ SELECT current_setting('threads') AS threads, current_setting('async_threads') AS async_threads $$);
+ threads | async_threads 
+---------+---------------
+       2 |             5
+(1 row)
+
+-- Without asynchronous I/O threads the files are read by the threads that run
+-- the query
+CALL duckdb.recycle_ddb();
+SET duckdb.async_threads = 0;
+SELECT * FROM duckdb.query($$ SELECT current_setting('threads') AS threads, current_setting('async_threads') AS async_threads $$);
+ threads | async_threads 
+---------+---------------
+       2 |             0
+(1 row)
+
+SELECT count(*) FROM read_parquet('../../data/iris.parquet');
+ count 
+-------
+   150
+(1 row)
+
+SELECT count(*) FROM read_csv('../../data/iris.csv');
+ count 
+-------
+   150
+(1 row)
+
+SELECT count(*) FROM read_parquet(ARRAY['../../data/iris.parquet', '../../data/iris.parquet', '../../data/iris.parquet']);
+ count 
+-------
+   450
+(1 row)
+
+CREATE TEMP TABLE async_threads_ddb USING duckdb AS SELECT g AS id, g::text AS t FROM generate_series(1, 10000) g;
+SELECT count(*), max(id), max(t) FROM async_threads_ddb;
+ count |  max  | max  
+-------+-------+------
+ 10000 | 10000 | 9999
+(1 row)
+
+DROP TABLE async_threads_ddb;
+-- Out of range values, -1 is the lowest one and stands for the DuckDB default
+CALL duckdb.recycle_ddb();
+SET duckdb.async_threads = -2;
+ERROR:  -2 is outside the valid range for parameter "duckdb.async_threads" (-1 .. 1024)
+SET duckdb.async_threads = 1025;
+ERROR:  1025 is outside the valid range for parameter "duckdb.async_threads" (-1 .. 1024)
+SET duckdb.async_threads = 1024;
+SHOW duckdb.async_threads;
+ duckdb.async_threads 
+----------------------
+ 1024
+(1 row)
+
+-- Only superusers can set it, like duckdb.threads
+CREATE USER async_threads_user IN ROLE duckdb_group;
+SET ROLE async_threads_user;
+SET duckdb.async_threads = 1;
+ERROR:  permission denied to set parameter "duckdb.async_threads"
+SET duckdb.threads = 1;
+ERROR:  permission denied to set parameter "duckdb.threads"
+RESET ROLE;
+DROP USER async_threads_user;
+-- Back to the DuckDB default
+RESET duckdb.threads;
+RESET duckdb.async_threads;
+SHOW duckdb.async_threads;
+ duckdb.async_threads 
+----------------------
+ -1
+(1 row)
+
+SELECT * FROM duckdb.query($$ SELECT current_setting('async_threads') > 0 AS default_is_positive $$);
+ default_is_positive 
+---------------------
+ t
+(1 row)
+
