@@ -348,7 +348,7 @@ IsExtensionRegistered() {
 		cache.json_oid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("any_json"), cache.schema_oid);
 		if (cache.json_oid == InvalidOid) {
 			/*
-			 * The type was called duckdb.json before version 1.3.0 of the
+			 * The type was called duckdb.json before version 1.2.3 of the
 			 * extension. That is still its name when the new library is
 			 * loaded but ALTER EXTENSION pg_duckdb UPDATE did not run yet.
 			 */

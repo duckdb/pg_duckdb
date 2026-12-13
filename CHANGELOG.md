@@ -1,3 +1,83 @@
+# 1.2.3 (2026-12-13)
+
+This release changes the extension schema, run `ALTER EXTENSION pg_duckdb UPDATE` after installing it.
+
+## Added
+
+- Add DuckDB foreign tables: `CREATE FOREIGN TABLE ... SERVER duckdb OPTIONS (location '...')` gives Parquet, CSV and JSON files a name and regular columns in Postgres, so that queries need neither the location and the reader options nor the `r['column']` syntax. See `docs/foreign_tables.md`. ([#951], [#1176])
+- Add `duckdb.async_threads` setting for the number of DuckDB asynchronous I/O threads of a connection. Without it every connection that uses DuckDB starts four times the number of CPU cores of such threads, whatever `duckdb.threads` is set to. ([#1156], [#1181])
+- Add `duckdb.ieee_floating_point_ops` setting, see the change of floating point operations below. ([#1152], [#1177])
+- Add `duckdb.max_worker_batch_size` setting, see the change of parallel Postgres scans below. ([#1187])
+
+## Changed
+
+- Rename the `duckdb.json` type to `duckdb.any_json`. `pg_dump` could not tell the casts to `duckdb.json` apart from the casts to the `json` type of Postgres, and a `pg_dump` of PostgreSQL 19 that is built with assertions failed on every database with pg_duckdb installed. Views and functions that use the type keep working after `ALTER EXTENSION pg_duckdb UPDATE`, SQL text that spells out the old name, such as an explicit `::duckdb.json` cast, has to be changed. ([#1175])
+- The result columns of a query that DuckDB executes are cast to the types, type modifiers and collations that Postgres derived for them: e.g. `length(text)` is an `integer` instead of a `bigint`, and `varchar(10)` and `jsonb` columns are no longer returned as `text` and `json`. This also fixes prepared statements failing with "query result type does not match portal result type". ([#1161], [#1172])
+- A division of two integers under DuckDB execution is an integer division that truncates towards zero and fails on a division by zero, like in Postgres: `7 / 2` is `3` instead of `3.5`. ([#1170])
+- Floating point operations without a finite result, like a division by zero, `ln(0)` or `sqrt(-1)`, raise an error under DuckDB execution, like in Postgres, instead of returning `Infinity` or `NaN`. Setting the new `duckdb.ieee_floating_point_ops` to `true` brings the previous behaviour back. ([#1152], [#1177])
+- The `duckdb.` prefix of settings is reserved: on PostgreSQL 15 and newer a setting with this prefix that pg_duckdb does not define, e.g. a misspelled one, is rejected instead of being silently ignored. Check `postgresql.conf` and connection options for such settings before upgrading, see `docs/settings.md`. ([#1094], [#1171])
+- `CREATE TABLE ... USING duckdb AS` reports the inserted rows like Postgres does for its own tables: the command tag is `SELECT n` instead of `CREATE TABLE AS`, and `ROW_COUNT` is set in PL/pgSQL. ([#1184])
+- The Postgres code of a Postgres table scan runs on the main thread of the backend instead of on DuckDB threads. This makes pg_duckdb work together with extensions based on pgrx, such as ParadeDB. ([#1155])
+- The parallel workers of a Postgres table scan convert their rows to DuckDB's format themselves and send them in batches of up to 2048 rows or `duckdb.max_worker_batch_size` (4MB by default), instead of row by row. Parallel scans now scale with the number of workers and are up to 13x faster for values like `jsonb` and arrays. ([#1187])
+
+## Fixed
+
+- Fix `pg_terminate_backend()`, a fast shutdown, `transaction_timeout` and `DROP DATABASE ... WITH (FORCE)` having no effect until DuckDB was done with a query, and a cancel request or `statement_timeout` being ignored, or failing the next statement of the session, during `COPY`, `CREATE TABLE ... USING duckdb AS`, `duckdb.raw_query()` and fetching from a streamed result. ([#1168])
+- Fix `NUMERIC` constants without a declared precision being rounded to 3 decimal digits or overflowing, e.g. `-0.0125` and `1e15::numeric`. ([#1096], [#1162], [#1165])
+- Fix casts to `varchar(n)` and `char(n)` not truncating the value to `n` characters. ([#1159], [#1173])
+- Fix casts to `timestamp(p)` not rounding like Postgres does for precisions other than 0, 3 and 6, and casts to `timestamptz(p)` failing. ([#1160], [#1174])
+- Fix a function call as the pattern of `LIKE` and `ILIKE`, e.g. `upper(name) LIKE upper('%ali%')`, failing with "Unexpected function in LIKE expression". ([#1152], [#1177])
+- Fix joins on text columns with a collation other than `C` losing rows, when the bounds of the join keys that DuckDB pushes down to the Postgres scan were compared with that collation. ([#1090], [#1186])
+- Fix Postgres errors that are raised while DuckDB plans or executes a query, e.g. a missing privilege or a statement timeout, being reported with SQLSTATE `XX000` and without their detail and hint. ([#1157], [#1166])
+- Fix utility statements of cached plans, i.e. in PL/pgSQL functions and prepared statements, failing, crashing the backend or doing something else on their second execution: `COPY` of a DuckDB table to a file, `CREATE FOREIGN TABLE ... SERVER duckdb`, `CREATE TABLE ... USING duckdb AS` and `CREATE MATERIALIZED VIEW`. ([#1184])
+- Fix `COPY ... TO` of a DuckDB table depending on the `search_path`: it failed with an empty `search_path` and could copy another table with the same name. ([#1093], [#1185])
+- Fix later queries of a session using a partly configured DuckDB instance after its initialization failed, e.g. with external access enabled despite `duckdb.enable_external_access = false`. ([#1167])
+- Fix a backend crash when the error of a parallel worker was raised while the backend waited for a lock, e.g. on a `lock_timeout`, and a failed query still running the Postgres scans of its other tables before it reported the error. ([#1188], [#1189])
+- Fix a use-after-free of the query text of Postgres scans, e.g. when `auto_explain` logs them for `EXPLAIN ANALYZE`. ([#1150], [#1153])
+- Fix a use-after-free in DuckDB threads when a transaction is aborted with an open cursor over a parallel Postgres scan. ([#1154])
+- Fix a read past the end of the statement in the redaction of secrets in the server log. ([#1179], [#1182])
+- Fix an assertion failure, or a "could not open relation with OID 0" error, when the C functions of the library are called in a database that does not have the extension. ([#1180], [#1183])
+
+[#951]: https://github.com/duckdb/pg_duckdb/pull/951
+[#1176]: https://github.com/duckdb/pg_duckdb/pull/1176
+[#1156]: https://github.com/duckdb/pg_duckdb/discussions/1156
+[#1181]: https://github.com/duckdb/pg_duckdb/pull/1181
+[#1152]: https://github.com/duckdb/pg_duckdb/discussions/1152
+[#1177]: https://github.com/duckdb/pg_duckdb/pull/1177
+[#1187]: https://github.com/duckdb/pg_duckdb/pull/1187
+[#1175]: https://github.com/duckdb/pg_duckdb/pull/1175
+[#1161]: https://github.com/duckdb/pg_duckdb/issues/1161
+[#1172]: https://github.com/duckdb/pg_duckdb/pull/1172
+[#1170]: https://github.com/duckdb/pg_duckdb/pull/1170
+[#1094]: https://github.com/duckdb/pg_duckdb/pull/1094
+[#1171]: https://github.com/duckdb/pg_duckdb/pull/1171
+[#1184]: https://github.com/duckdb/pg_duckdb/pull/1184
+[#1155]: https://github.com/duckdb/pg_duckdb/pull/1155
+[#1168]: https://github.com/duckdb/pg_duckdb/pull/1168
+[#1096]: https://github.com/duckdb/pg_duckdb/issues/1096
+[#1162]: https://github.com/duckdb/pg_duckdb/pull/1162
+[#1165]: https://github.com/duckdb/pg_duckdb/pull/1165
+[#1159]: https://github.com/duckdb/pg_duckdb/issues/1159
+[#1173]: https://github.com/duckdb/pg_duckdb/pull/1173
+[#1160]: https://github.com/duckdb/pg_duckdb/issues/1160
+[#1174]: https://github.com/duckdb/pg_duckdb/pull/1174
+[#1090]: https://github.com/duckdb/pg_duckdb/pull/1090
+[#1186]: https://github.com/duckdb/pg_duckdb/pull/1186
+[#1157]: https://github.com/duckdb/pg_duckdb/issues/1157
+[#1166]: https://github.com/duckdb/pg_duckdb/pull/1166
+[#1093]: https://github.com/duckdb/pg_duckdb/pull/1093
+[#1185]: https://github.com/duckdb/pg_duckdb/pull/1185
+[#1167]: https://github.com/duckdb/pg_duckdb/pull/1167
+[#1188]: https://github.com/duckdb/pg_duckdb/pull/1188
+[#1189]: https://github.com/duckdb/pg_duckdb/pull/1189
+[#1150]: https://github.com/duckdb/pg_duckdb/issues/1150
+[#1153]: https://github.com/duckdb/pg_duckdb/pull/1153
+[#1154]: https://github.com/duckdb/pg_duckdb/pull/1154
+[#1179]: https://github.com/duckdb/pg_duckdb/issues/1179
+[#1182]: https://github.com/duckdb/pg_duckdb/pull/1182
+[#1180]: https://github.com/duckdb/pg_duckdb/issues/1180
+[#1183]: https://github.com/duckdb/pg_duckdb/pull/1183
+
 # 1.2.2 (2026-11-23)
 
 ## Added
