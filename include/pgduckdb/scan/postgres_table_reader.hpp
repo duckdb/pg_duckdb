@@ -72,11 +72,16 @@ public:
 	void Init(std::string table_scan_query, bool count_tuples_only);
 	void Cleanup(bool query_failed = false);
 	void CleanupIfNeeded(bool query_failed = false) noexcept;
-	bool GetNextMinimalWorkerTuple(ByteBuffer &minimal_tuples, std::vector<size_t> &offsets);
-	TupleTableSlot *InitTupleSlot();
+	bool GetNextWorkerBatch(ByteBuffer &batches, std::vector<size_t> &batch_offsets);
 	int
 	NumWorkersLaunched() const {
 		return nworkers_launched;
+	}
+	// Whether the parallel workers send their rows in batches, as DataChunks (see WrapPlanInWorkerBatch). Then
+	// GetNextWorkerBatch returns the rows instead of GetNextTuple.
+	bool
+	UsesWorkerBatches() const {
+		return worker_batches;
 	}
 
 private:
@@ -93,8 +98,9 @@ private:
 	void Abandon();
 
 	TupleTableSlot *GetNextTupleUnsafe();
-	TupleTableSlot *InitTupleSlotUnsafe();
 	MinimalTuple GetNextWorkerTuple();
+	const char *GetNextBatchPieceFrom(int reader_index, size_t *piece_size);
+	void WaitForWorkerMessages();
 	int ParallelWorkerNumber(Cardinality cardinality);
 	bool CanTableScanRunInParallel(Plan *plan);
 	bool MarkPlanParallelAware(Plan *plan);
@@ -107,13 +113,16 @@ private:
 	ParallelExecutorInfo *parallel_executor_info;
 	void **parallel_worker_readers;
 	TupleTableSlot *slot;
-	// The slots of the DuckDB threads, see InitTupleSlotUnsafe
-	MemoryContext thread_slots_context;
 	int nworkers_launched;
 	int nreaders;
 	int next_parallel_reader;
 	bool entered_parallel_mode;
 	bool cleaned_up;
+	// The table that is scanned, and the numbers of the columns that the scan returns, for the parallel workers that
+	// convert the rows (see WrapPlanInWorkerBatch). NIL if the scan returns anything else than plain columns.
+	Oid batch_relid;
+	List *batch_attnums;
+	bool worker_batches;
 };
 
 } // namespace pgduckdb

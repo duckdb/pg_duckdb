@@ -46,6 +46,8 @@ typedef struct DuckdbScanState {
 	ParamListInfo params;
 	duckdb::Connection *duckdb_connection;
 	duckdb::PreparedStatement *prepared_statement;
+	// Whether the prepared statement is DuckDB's EXPLAIN of the query, rather than the query itself
+	bool is_explain_query;
 	bool is_executed;
 	bool fetch_next;
 	duckdb::unique_ptr<duckdb::QueryResult> query_results;
@@ -223,6 +225,7 @@ Duckdb_BeginCustomScan_Cpp(CustomScanState *cscanstate, EState *estate, int /*ef
 	duckdb_scan_state->duckdb_connection = pgduckdb::DuckDBManager::GetConnection();
 	duckdb_scan_state->prepared_statement = prepared_query.release();
 	duckdb_scan_state->params = estate->es_param_list_info;
+	duckdb_scan_state->is_explain_query = is_explain_query;
 	duckdb_scan_state->is_executed = false;
 	duckdb_scan_state->fetch_next = true;
 }
@@ -566,6 +569,16 @@ Duckdb_ExplainCustomScan_Cpp(CustomScanState *node, ExplainState *es) {
 	duckdb_explain_format = pgduckdb::pg::DuckdbExplainFormat(es);
 
 	DuckdbScanState *duckdb_scan_state = (DuckdbScanState *)node;
+	/*
+	 * Outside of an EXPLAIN statement, e.g. when auto_explain logs the plan of
+	 * a query once it's done, the prepared statement is the query itself.
+	 * Executing it here would run the query a second time, and auto_explain
+	 * does that after the snapshot of the query is gone. So there's no DuckDB
+	 * plan to show then.
+	 */
+	if (!duckdb_scan_state->is_explain_query) {
+		return;
+	}
 	ExecuteQuery(duckdb_scan_state);
 
 	auto chunk = FetchChunk(duckdb_scan_state);

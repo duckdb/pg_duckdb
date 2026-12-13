@@ -52,6 +52,7 @@ test: projection_pushdown_unsupported_type
 test: query_filter
 test: read_functions
 test: scan_postgres_tables
+test: scan_row_larger_than_1gb
 test: search_path
 test: simple_functions
 test: standard_conforming_strings

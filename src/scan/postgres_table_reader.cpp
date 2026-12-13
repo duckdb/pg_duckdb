@@ -5,10 +5,12 @@
 #include "pgduckdb/pgduckdb_hooks.hpp"
 #include "pgduckdb/pg/interrupts.hpp"
 #include "pgduckdb/utility/main_thread_dispatcher.hpp"
+#include "pgduckdb/scan/postgres_worker_batch.hpp"
 
 extern "C" {
 #include "postgres.h"
 #include "access/htup_details.h"
+#include "access/parallel.h"
 #include "miscadmin.h"
 #include "access/xact.h"
 #include "commands/explain.h"
@@ -41,8 +43,9 @@ namespace pgduckdb {
 
 PostgresTableReader::PostgresTableReader()
     : table_scan_query(), table_scan_query_desc(nullptr), table_scan_planstate(nullptr),
-      parallel_executor_info(nullptr), parallel_worker_readers(nullptr), slot(nullptr), thread_slots_context(nullptr),
-      nworkers_launched(0), nreaders(0), next_parallel_reader(0), entered_parallel_mode(false), cleaned_up(false) {
+      parallel_executor_info(nullptr), parallel_worker_readers(nullptr), slot(nullptr), nworkers_launched(0),
+      nreaders(0), next_parallel_reader(0), entered_parallel_mode(false), cleaned_up(false), batch_relid(InvalidOid),
+      batch_attnums(nullptr), worker_batches(false) {
 }
 
 void
@@ -71,6 +74,21 @@ PostgresTableReader::InitUnsafe(bool count_tuples_only) {
 	RangeTblEntry *rte = linitial_node(RangeTblEntry, query->rtable);
 
 	char persistence = get_rel_persistence(rte->relid);
+
+	// The parallel workers convert the columns of the table to the same DuckDB types as the DuckDB table that scans
+	// it, see WrapPlanInWorkerBatch. The scan query selects plain columns of the table, otherwise the workers send
+	// the rows as Postgres tuples.
+	batch_relid = rte->relid;
+	batch_attnums = NIL;
+	ListCell *lc;
+	foreach (lc, query->targetList) {
+		TargetEntry *target_entry = lfirst_node(TargetEntry, lc);
+		if (!IsA(target_entry->expr, Var)) {
+			batch_attnums = NIL;
+			break;
+		}
+		batch_attnums = lappend_int(batch_attnums, castNode(Var, target_entry->expr)->varattno);
+	}
 
 	PlannedStmt *planned_stmt = PlanPostgresQuery(query, query_text, 0, nullptr);
 
@@ -128,12 +146,23 @@ PostgresTableReader::InitRunWithParallelScan(PlannedStmt *planned_stmt, bool cou
 	EnterParallelMode();
 	entered_parallel_mode = true;
 
+	// The workers send the rows in batches, see WrapPlanInWorkerBatch. Not for count_tuples_only, which returns a
+	// single row per worker.
+	PlanState *parallel_planstate = table_scan_planstate;
+	if (!count_tuples_only && batch_attnums != NIL) {
+		Plan *batch_plan = WrapPlanInWorkerBatch(table_scan_planstate->plan, batch_relid, batch_attnums);
+		parallel_planstate =
+		    MakeLeaderWorkerBatchState(batch_plan, table_scan_planstate, table_scan_query_desc->estate);
+	}
+
 	ParallelContext *pcxt;
 	parallel_executor_info =
-	    ExecInitParallelPlan(table_scan_planstate, table_scan_query_desc->estate, nullptr, parallel_workers, -1);
+	    ExecInitParallelPlan(parallel_planstate, table_scan_query_desc->estate, nullptr, parallel_workers, -1);
 	pcxt = parallel_executor_info->pcxt;
 	LaunchParallelWorkers(pcxt);
 	nworkers_launched = pcxt->nworkers_launched;
+	// Without workers this process runs the scan itself, without batches
+	worker_batches = parallel_planstate != table_scan_planstate && nworkers_launched > 0;
 
 	if (pcxt->nworkers_launched > 0) {
 		ExecParallelCreateReaders(parallel_executor_info);
@@ -145,44 +174,6 @@ PostgresTableReader::InitRunWithParallelScan(PlannedStmt *planned_stmt, bool cou
 	if (!interrupts_can_be_process) {
 		HOLD_CANCEL_INTERRUPTS();
 	}
-}
-
-/*
- * Initializes a tuple slot that a DuckDB thread converts the rows of the scan in.
- *
- * Returns NULL if the table reader has already been cleaned up, e.g., if concurrent threads
- * have finished the scan and triggered cleanup).
- */
-TupleTableSlot *
-PostgresTableReader::InitTupleSlot() {
-	D_ASSERT(!cleaned_up);
-	return PostgresMemberGuard(PostgresTableReader::InitTupleSlotUnsafe);
-}
-
-/*
- * The slots are deformed by DuckDB threads without holding the GlobalProcessLock. Deforming a tuple caches the
- * attribute offsets in the tuple descriptor of the slot, so every slot gets its own copy of the descriptor.
- *
- * The slots and their descriptors are not part of the executor state of the scan: when the transaction aborts, e.g.
- * with an open cursor over a streamed DuckDB result, Postgres frees the memory of the portal, and the executor state
- * of the scan is freed before the memory of the DuckDB query, which is where the DuckDB query is stopped (see
- * ReleaseDuckdbResourcesCallback). DuckDB threads could still convert rows in these slots until then. So they are kept
- * in a context of the transaction, which an abort only frees after the DuckDB query is gone. The cleanup of the scan
- * deletes it otherwise.
- */
-TupleTableSlot *
-PostgresTableReader::InitTupleSlotUnsafe() {
-	if (!thread_slots_context) {
-		thread_slots_context =
-		    AllocSetContextCreate(TopTransactionContext, "PostgresTableReaderThreadSlots", ALLOCSET_SMALL_SIZES);
-	}
-	MemoryContext old_context = MemoryContextSwitchTo(thread_slots_context);
-	TupleDesc tuple_desc = CreateTupleDescCopy(table_scan_planstate->ps_ResultTupleDesc);
-	// The slots only hold minimal tuples that they don't own, and the descriptor isn't reference counted, so deleting
-	// the context releases everything
-	TupleTableSlot *thread_slot = MakeSingleTupleTableSlot(tuple_desc, &TTSOpsMinimalTuple);
-	MemoryContextSwitchTo(old_context);
-	return thread_slot;
 }
 
 PostgresTableReader::~PostgresTableReader() {
@@ -294,8 +285,6 @@ PostgresTableReader::Abandon() {
 	nreaders = 0;
 	table_scan_query_desc = nullptr;
 	entered_parallel_mode = false;
-	// Freed with the memory of the transaction
-	thread_slots_context = nullptr;
 }
 
 /*
@@ -337,12 +326,6 @@ PostgresTableReader::FinishCleanupUnsafe() {
 	if (entered_parallel_mode) {
 		entered_parallel_mode = false;
 		ExitParallelMode();
-	}
-
-	if (thread_slots_context) {
-		MemoryContext context = thread_slots_context;
-		thread_slots_context = nullptr;
-		MemoryContextDelete(context);
 	}
 }
 
@@ -465,6 +448,8 @@ PostgresTableReader::GetNextTuple() {
 
 TupleTableSlot *
 PostgresTableReader::GetNextTupleUnsafe() {
+	// The rows of a scan with worker batches are read with GetNextWorkerBatch
+	D_ASSERT(!worker_batches);
 	if (nreaders > 0) {
 		MinimalTuple worker_minmal_tuple = GetNextWorkerTuple();
 		if (HeapTupleIsValid(worker_minmal_tuple)) {
@@ -480,27 +465,99 @@ PostgresTableReader::GetNextTupleUnsafe() {
 }
 
 /*
- * Reads the next minimal tuple from a Postgres parallel worker and appends a copy of it to the provided buffer.
- * This function should only be called when the table scan is running with parallel workers.
- *
- * @param minimal_tuples Buffer that the tuple is appended to, at a MAXALIGNed offset.
- * @param offsets The offset of the tuple in minimal_tuples is appended to this.
- * @return true if a tuple was read and copied; false if the scan is complete and no more tuples are available.
+ * Reads the next batch from a Postgres parallel worker (see WrapPlanInWorkerBatch) and appends a copy of it to
+ * batches, at a MAXALIGNed offset, which is appended to batch_offsets. Returns false if the workers have no more
+ * batches. Only for scans whose workers send batches.
  *
  * Note: Must be called on the main thread, while holding the GlobalProcessLock.
  */
 bool
-PostgresTableReader::GetNextMinimalWorkerTuple(ByteBuffer &minimal_tuples, std::vector<size_t> &offsets) {
-	MinimalTuple worker_minmal_tuple = GetNextWorkerTuple();
-	if (!HeapTupleIsValid(worker_minmal_tuple)) {
+PostgresTableReader::GetNextWorkerBatch(ByteBuffer &batches, std::vector<size_t> &batch_offsets) {
+	D_ASSERT(worker_batches);
+	MinimalTuple piece_tuple = GetNextWorkerTuple();
+	if (!HeapTupleIsValid(piece_tuple)) {
 		return false;
 	}
+	// GetNextWorkerTuple keeps reading from the worker that returned a tuple, until it has no more
+	int reader_index = next_parallel_reader;
 
-	// deep copy worker_minmal_tuple to the buffer, a queue message is exactly t_len bytes long
-	size_t offset = MAXALIGN(minimal_tuples.Size());
-	memcpy(minimal_tuples.Append(offset, worker_minmal_tuple->t_len), worker_minmal_tuple, worker_minmal_tuple->t_len);
-	offsets.push_back(offset);
+	size_t piece_size;
+	const char *piece = GetWorkerBatchPiece(piece_tuple, &piece_size);
+	WorkerBatchHeader header;
+	memcpy(&header, piece, sizeof(header));
+	size_t batch_size = MAXALIGN(sizeof(WorkerBatchHeader)) + header.size;
+	size_t offset = MAXALIGN(batches.Size());
+	uint8_t *batch = batches.Append(offset, batch_size);
+
+	// The other pieces of a large batch follow the first in the queue of the same worker
+	size_t received_size = 0;
+	while (true) {
+		if (piece_size > batch_size - received_size) {
+			elog(ERROR, "(PGDuckDB/GetNextWorkerBatch) Postgres parallel worker sent more than the size of its batch");
+		}
+		memcpy(batch + received_size, piece, piece_size);
+		received_size += piece_size;
+		if (received_size >= batch_size) {
+			break;
+		}
+		piece = GetNextBatchPieceFrom(reader_index, &piece_size);
+	}
+	batch_offsets.push_back(offset);
 	return true;
+}
+
+/*
+ * Waits until a parallel worker sent a message on its tuple queue (a piece of a batch, or a tuple for scans that
+ * aren't batched), or an interrupt ends the query.
+ *
+ * It is safe to wait on the latch, because the tuple queues of the workers are read on the main thread, holding the
+ * GlobalProcessLock.
+ */
+void
+PostgresTableReader::WaitForWorkerMessages() {
+	WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH, 0, PG_WAIT_EXTENSION);
+	/* No need to use PostgresFunctionGuard here, because ResetLatch is a trivial function */
+	ResetLatch(MyLatch);
+	/*
+	 * Process an interrupt that ends the query (termination, a cancel request, a timeout), otherwise this could wait
+	 * forever, e.g. for a worker that waits for a lock. ProcessInterrupts() raises its error before it gets to the
+	 * messages of the parallel workers. Unlike Gather, we don't process those here: an error of a worker would then
+	 * fail the query even when DuckDB doesn't need more rows (e.g. for a LIMIT), and processing them clears
+	 * ParallelMessagePending, so that the cleanup could miss that a worker exited. Their errors are raised when the
+	 * scan is cleaned up (see CleanupUnsafe).
+	 */
+	if (pg::QueryInterruptPending()) {
+		CHECK_FOR_INTERRUPTS();
+	}
+}
+
+/*
+ * Reads the next piece of a batch from the given parallel worker, waiting for it if needed. For the pieces of a batch
+ * after the first, which the worker sends right after it. Raises a Postgres error, not a C++ exception: this runs in a
+ * PostgresLambdaGuard.
+ */
+const char *
+PostgresTableReader::GetNextBatchPieceFrom(int reader_index, size_t *piece_size) {
+	auto reader = static_cast<TupleQueueReader *>(parallel_worker_readers[reader_index]);
+	while (true) {
+		bool reader_done = false;
+		MinimalTuple tuple = TupleQueueReaderNext(reader, true, &reader_done);
+		if (tuple) {
+			return GetWorkerBatchPiece(tuple, piece_size);
+		}
+		if (reader_done) {
+			// The worker failed while it sent a batch. The rows of the scan are incomplete, so the query fails. The
+			// cleanup of a failed query doesn't read the messages of the workers, so raise the error of the worker
+			// itself, if it sent one, rather than this less helpful one.
+#if PG_VERSION_NUM >= 180000
+			ProcessParallelMessages();
+#else
+			HandleParallelMessages();
+#endif
+			elog(ERROR, "(PGDuckDB/GetNextWorkerBatch) Postgres parallel worker exited in the middle of a batch");
+		}
+		WaitForWorkerMessages();
+	}
 }
 
 MinimalTuple
@@ -541,24 +598,7 @@ PostgresTableReader::GetNextWorkerTuple() {
 
 		nvisited++;
 		if (nvisited >= nreaders) {
-			/*
-			 * It is safe to make this call, because GetNextTuple() and GetNextMinimalWorkerTuple() run on the main
-			 * thread, holding the GlobalProcessLock.
-			 */
-			WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH, 0, PG_WAIT_EXTENSION);
-			/* No need to use PostgresFunctionGuard here, because ResetLatch is a trivial function */
-			ResetLatch(MyLatch);
-			/*
-			 * Process an interrupt that ends the query (termination, a cancel request, a timeout), otherwise this could
-			 * wait forever, e.g. for a worker that waits for a lock. ProcessInterrupts() raises its error before it
-			 * gets to the messages of the parallel workers. Unlike Gather, we don't process those here: an error of a
-			 * worker would then fail the query even when DuckDB doesn't need more rows (e.g. for a LIMIT), and
-			 * processing them clears ParallelMessagePending, so that the cleanup could miss that a worker exited. Their
-			 * errors are raised when the scan is cleaned up (see CleanupUnsafe).
-			 */
-			if (pg::QueryInterruptPending()) {
-				CHECK_FOR_INTERRUPTS();
-			}
+			WaitForWorkerMessages();
 			nvisited = 0;
 		}
 	}
