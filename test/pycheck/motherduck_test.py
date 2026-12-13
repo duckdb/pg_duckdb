@@ -65,21 +65,17 @@ def test_md_create_table(md_cur: Cursor, ddb):
         md_cur.sql("CREATE TABLE t4(a int) USING heap")
 
 
-def test_md_copy_to_stdout_empty_search_path(md_cur: Cursor):
+def test_md_copy_to_stdout_empty_search_path(md_cur: Cursor, default_db_name):
     # COPY rewrites DuckDB tables to SELECT *; permanent (MotherDuck) tables
-    # require a schema-qualified rewrite when search_path is empty.
-    md_cur.sql(
-        "CREATE TABLE public.copy_search_path_repro (id INT, name TEXT) USING duckdb"
-    )
-    md_cur.sql(
-        "INSERT INTO public.copy_search_path_repro VALUES (1, 'Alice'), (2, 'Bob')"
-    )
+    # require a schema-qualified rewrite when search_path is empty. The table
+    # is created in the database of this test, which is dropped afterwards.
+    table = f"ddb${default_db_name}.t1"
+    md_cur.sql(f"CREATE TABLE {table} (id INT, name TEXT) USING duckdb")
+    md_cur.sql(f"INSERT INTO {table} VALUES (1, 'Alice'), (2, 'Bob')")
     md_cur.sql("SET search_path = ''")
-    with md_cur.copy("COPY public.copy_search_path_repro TO STDOUT") as copy:
+    with md_cur.copy(f"COPY {table} TO STDOUT") as copy:
         rows = list(copy.rows())
         assert rows == [("1", "Alice"), ("2", "Bob")]
-    md_cur.sql("RESET search_path")
-    md_cur.sql("DROP TABLE public.copy_search_path_repro")
 
 
 def test_md_table_dropped_when_disabled(md_cur: Cursor, ddb):
