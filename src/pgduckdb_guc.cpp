@@ -147,6 +147,7 @@ bool duckdb_allow_unredacted_secrets = false;
 bool duckdb_allow_unsigned_extensions = false;
 bool duckdb_autoinstall_known_extensions = true;
 bool duckdb_autoload_known_extensions = true;
+bool duckdb_ieee_floating_point_ops = false;
 char *duckdb_temp_directory = MakeDirName("temp");
 char *duckdb_extension_directory = MakeDirName("extensions");
 char *duckdb_max_temp_directory_size = strdup("");
@@ -214,6 +215,11 @@ InitGUC() {
 	    "duckdb.autoload_known_extensions",
 	    "Whether known extensions are allowed to be automatically loaded when a DuckDB query depends on them",
 	    &duckdb_autoload_known_extensions, PGC_SUSET);
+
+	DefineCustomDuckDBVariable(
+	    "duckdb.ieee_floating_point_ops",
+	    "Whether floating point operations in DuckDB return Infinity or NaN instead of raising an error",
+	    &duckdb_ieee_floating_point_ops);
 
 	DefineCustomDuckDBVariable("duckdb.max_memory", "The maximum memory DuckDB can use in MB (e.g., 4096 for 4GB)",
 	                           &duckdb_maximum_memory, 0, INT_MAX, PGC_SUSET, GUC_UNIT_MB);

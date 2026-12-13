@@ -19,6 +19,7 @@ extern bool duckdb_allow_unredacted_secrets;
 extern bool duckdb_allow_unsigned_extensions;
 extern bool duckdb_autoinstall_known_extensions;
 extern bool duckdb_autoload_known_extensions;
+extern bool duckdb_ieee_floating_point_ops;
 extern int duckdb_threads_for_postgres_scan;
 extern int duckdb_max_workers_per_postgres_scan;
 extern char *duckdb_postgres_role;

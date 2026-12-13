@@ -35,6 +35,32 @@ Sets the default collation to use for DuckDB string operations and sorting. This
 - **Default**: `""` (empty - uses DuckDB default)
 - **Access**: Superuser-only
 
+### `duckdb.ieee_floating_point_ops`
+
+Determines what floating point operations without a finite result do under DuckDB execution, and is passed to DuckDB's setting of the same name. Unlike in DuckDB, it is off by default, because that is how PostgreSQL behaves:
+
+| Query | `false` (default), like PostgreSQL | `true`, like DuckDB |
+|---|---|---|
+| `SELECT x / y` (`double precision`, `y` is `0`) | error: division by zero | `Infinity` |
+| `SELECT ln(0::float8)` | error | `-Infinity` |
+| `SELECT sqrt(-1::float8)` | error | `NaN` |
+
+This covers the division, `sqrt`, `ln`, `log`, `power` of zero with a negative exponent, and the trigonometric functions. It also covers the division of `numeric` values, which DuckDB divides as `double precision`. Operations on `Infinity` and `NaN` values, like `'Infinity'::float8 + 1`, have the same result with both values of the setting. Two cases are not covered and return a value with both of them, while PostgreSQL raises an error: an overflow in `exp` returns `Infinity`, and `power` with a negative base and a non-integer exponent returns `NaN`. In the other direction, `cot(0)` and a division of `NaN` by zero raise an error when the setting is off, while PostgreSQL returns `Infinity` and `NaN`.
+
+When the setting is off, some queries that guard an operation against such an input fail in DuckDB, while they succeed in PostgreSQL. DuckDB evaluates the argument of an aggregate before its `FILTER` clause, and both sides of `AND` and `OR` in a result column:
+
+```sql
+SELECT sum(x / y) FILTER (WHERE y <> 0) FROM t;  -- fails if y is 0 in some row
+SELECT y <> 0 AND x / y > 1 FROM t;              -- fails if y is 0 in some row
+```
+
+A guard in `WHERE` or `HAVING`, a `CASE` expression, or `nullif` works like in PostgreSQL, e.g. `sum(CASE WHEN y <> 0 THEN x / y END)` or `x / nullif(y, 0)`. The division of integers always raises an error on a division by zero, the setting does not change that.
+
+Like other settings that are passed to DuckDB, it cannot be changed after DuckDB has been initialized in the session. Set it in `postgresql.conf`, with `ALTER ROLE ... SET` or `ALTER DATABASE ... SET`, or at the start of the session. To change it later, reset the DuckDB instance with `CALL duckdb.recycle_ddb()` first.
+
+- **Default**: `false`
+- **Access**: General
+
 ## Security
 
 ### `duckdb.postgres_role`

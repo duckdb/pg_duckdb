@@ -148,6 +148,12 @@ DuckDBManager::InitializeDatabase() {
 	config.SetOptionByName("custom_user_agent", user_agent);
 	config.SetOptionByName("default_null_order", "postgres");
 
+	/*
+	 * Postgres raises errors for floating point operations like a division by
+	 * zero, ln(0) or sqrt(-1), where DuckDB by default returns Infinity or NaN.
+	 * So unlike in DuckDB, this option is off by default.
+	 */
+	SET_DUCKDB_OPTION(ieee_floating_point_ops);
 	SET_DUCKDB_OPTION(allow_unsigned_extensions);
 	SET_DUCKDB_OPTION(allow_community_extensions);
 	SET_DUCKDB_OPTION(allow_unredacted_secrets);
