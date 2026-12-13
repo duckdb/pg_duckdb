@@ -79,3 +79,33 @@ def test_text_join_filter_collation(cur: Cursor, column_type):
         """("join key" >= 'Z100') AND ("join key" <= 'a199')""" in scan_query
         for scan_query in scan_queries()
     )
+
+
+@pytest.mark.parametrize("collation", ["C", "POSIX"])
+def test_text_join_filter_byte_ordered_column(cur: Cursor, collation):
+    """The bounds of a join keep the collation of a byte ordered column
+
+    Postgres compares such a column like DuckDB does, and it can only use an
+    index of the column for a comparison with the collation of the column.
+    """
+    cur.sql(f'CREATE TABLE build_keys (k text COLLATE "{collation}")')
+    cur.sql(
+        "INSERT INTO build_keys SELECT prefix || n "
+        "FROM (VALUES ('Z'), ('a')) prefixes(prefix), generate_series(100, 199) n"
+    )
+    cur.sql("CREATE TABLE probe_keys AS SELECT k FROM build_keys")
+    cur.sql("ANALYZE build_keys, probe_keys")
+
+    messages = []
+    cur.connection.add_notice_handler(
+        lambda diag: messages.append(diag.message_primary)
+    )
+
+    cur.sql("SET duckdb.force_execution = true")
+    cur.sql("SET client_min_messages = debug1")
+    assert cur.sql("SELECT count(*) FROM probe_keys JOIN build_keys USING (k)") == 200
+    assert any(
+        "PostgresSeqScanGlobalState" in message
+        and "(k >= 'Z100') AND (k <= 'a199')" in message
+        for message in messages
+    )

@@ -13,6 +13,7 @@
 #include "pgduckdb/scan/postgres_table_reader.hpp"
 #include "pgduckdb/pgduckdb_types.hpp"
 #include "pgduckdb/pgduckdb_utils.hpp"
+#include "pgduckdb/pg/locale.hpp"
 #include "pgduckdb/pg/memory.hpp"
 #include "pgduckdb/pg/relations.hpp"
 #include "pgduckdb/pgduckdb_guc.hpp"
@@ -323,18 +324,19 @@ ExpressionToString(const duckdb::Expression &expr, const duckdb::string &column_
 
 std::optional<duckdb::string>
 PostgresScanGlobalState::ExtractQueryFilters(const duckdb::Expression &expr, const char *column_name,
-                                             bool is_inside_optional_filter) {
+                                             bool is_byte_ordered_column, bool is_inside_optional_filter) {
 	is_inside_optional_filter |= duckdb::ExpressionFilter::IsOptionalExpression(expr);
 
 	if (duckdb::ExpressionFilter::IsRootOptionalExpression(expr)) {
 		auto child = duckdb::ExpressionFilter::GetOptionalFilterChild(expr);
-		return child ? ExtractQueryFilters(*child, column_name, true) : std::nullopt;
+		return child ? ExtractQueryFilters(*child, column_name, is_byte_ordered_column, true) : std::nullopt;
 	}
 
 	if (expr.GetExpressionType() == duckdb::ExpressionType::CONJUNCTION_AND) {
 		duckdb::vector<duckdb::string> child_filters;
 		for (auto &child : expr.Cast<duckdb::BoundConjunctionExpression>().GetChildren()) {
-			if (auto child_filter = ExtractQueryFilters(*child, column_name, is_inside_optional_filter)) {
+			if (auto child_filter =
+			        ExtractQueryFilters(*child, column_name, is_byte_ordered_column, is_inside_optional_filter)) {
 				child_filters.emplace_back(*child_filter);
 			}
 		}
@@ -344,7 +346,9 @@ PostgresScanGlobalState::ExtractQueryFilters(const duckdb::Expression &expr, con
 		return "(" + FilterJoin(child_filters, " AND ") + ")";
 	}
 
-	auto filter = ExpressionToString(expr, column_name, is_inside_optional_filter);
+	/* Postgres can only use an index of the column for a comparison with the collation of the column */
+	bool byte_order = is_inside_optional_filter && !is_byte_ordered_column;
+	auto filter = ExpressionToString(expr, column_name, byte_order);
 	if (!filter && !is_inside_optional_filter) {
 		throw duckdb::Exception(duckdb::ExceptionType::EXECUTOR, "Invalid Filter: " + expr.ToString());
 	}
@@ -429,7 +433,7 @@ PostgresScanGlobalState::ConstructTableScanQuery(const duckdb::TableFunctionInit
 		auto attr = GetAttr(table_tuple_desc, attr_num - 1);
 		auto col = pgduckdb::QuoteIdentifier(GetAttName(attr));
 		auto &expr = duckdb::ExpressionFilter::GetExpressionFilter(*filter, "PostgresScan").expr;
-		if (auto column_query_filters = ExtractQueryFilters(*expr, col, false)) {
+		if (auto column_query_filters = ExtractQueryFilters(*expr, col, pg::IsByteOrderedColumn(attr), false)) {
 			query_filters.emplace_back(*column_query_filters);
 		}
 	}

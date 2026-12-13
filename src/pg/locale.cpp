@@ -15,6 +15,7 @@ extern "C" {
 #endif
 
 extern "C" {
+#include "catalog/pg_attribute.h"
 #include "utils/pg_locale.h"
 }
 
@@ -26,6 +27,24 @@ IsCLocale(Oid collation_id) {
 	return pg_newlocale_from_collation(collation_id)->collate_is_c;
 #else
 	return lc_ctype_is_c(collation_id);
+#endif
+}
+
+/*
+ * Returns true if Postgres compares the values of this column by their bytes, like DuckDB does: its collation is "C"
+ * or the same as "C", e.g. the default collation of a database with the C locale. That's also the answer for a
+ * column of a type without collations.
+ */
+bool
+IsByteOrderedColumn(Form_pg_attribute att) {
+	Oid collation_id = att->attcollation;
+	if (!OidIsValid(collation_id)) {
+		return true;
+	}
+#if PG_VERSION_NUM >= 180000
+	return pg_newlocale_from_collation(collation_id)->collate_is_c;
+#else
+	return lc_collate_is_c(collation_id);
 #endif
 }
 
