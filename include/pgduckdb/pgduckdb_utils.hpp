@@ -25,6 +25,7 @@ extern MemoryContext CurrentMemoryContext;
 extern ErrorContextCallback *error_context_stack;
 extern ErrorData *CopyErrorData();
 extern void FlushErrorState();
+extern void LockErrorCleanup();
 }
 
 namespace pgduckdb {
@@ -105,6 +106,12 @@ __PostgresFunctionGuard__(const char *func_name, FuncArgs... args) {
 		if (sigsetjmp(_local_sigjmp_buf, 0) == 0) {
 			PG_exception_stack = &_local_sigjmp_buf;
 
+			// An error raised while waiting for a lock, e.g. one of a parallel worker that is raised while processing
+			// interrupts, leaves this backend in the wait queue of the lock. Postgres takes it out when it aborts the
+			// transaction, but pg_duckdb catches the error and can still run Postgres code afterwards, e.g. for its
+			// other Postgres scans. Waiting for a lock again would then queue this backend twice, which corrupts the
+			// queue.
+			LockErrorCleanup();
 			edata = CopyErrorData();
 			FlushErrorState();
 		} else {
@@ -151,6 +158,8 @@ __PostgresMemberGuard__(ReturnType (T::*func)(FuncArgs... args), T *instance, co
 		if (sigsetjmp(_local_sigjmp_buf, 0) == 0) {
 			PG_exception_stack = &_local_sigjmp_buf;
 
+			// See __PostgresFunctionGuard__
+			LockErrorCleanup();
 			edata = CopyErrorData();
 			FlushErrorState();
 		} else {
@@ -194,6 +203,8 @@ PostgresLambdaGuard(const char *name, Func &&func) -> decltype(func()) {
 		if (sigsetjmp(_local_sigjmp_buf, 0) == 0) {
 			PG_exception_stack = &_local_sigjmp_buf;
 
+			// See __PostgresFunctionGuard__
+			LockErrorCleanup();
 			edata = CopyErrorData();
 			FlushErrorState();
 		} else {
