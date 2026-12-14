@@ -169,13 +169,13 @@ GROUP BY date;
 Run PostgreSQL with pg_duckdb pre-installed in a docker container:
 
 ```bash
-docker run -d -e POSTGRES_PASSWORD=duckdb pgduckdb/pgduckdb:18-v1.2.2
+docker run -d -e POSTGRES_PASSWORD=duckdb pgduckdb/pgduckdb:18-v1.2.3
 ```
 
 With MotherDuck:
 ```bash
 export MOTHERDUCK_TOKEN=<your_token>
-docker run -d -e POSTGRES_PASSWORD=duckdb -e MOTHERDUCK_TOKEN pgduckdb/pgduckdb:18-v1.2.2
+docker run -d -e POSTGRES_PASSWORD=duckdb -e MOTHERDUCK_TOKEN pgduckdb/pgduckdb:18-v1.2.3
 ```
 
 ### Try with Hydra

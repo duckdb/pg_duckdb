@@ -4,11 +4,11 @@
 
 Any tagged release are built and pushed with the tag `$POSTGRES_VERSION-$TAG`, for example:
 
-* `15-v1.2.2`
-* `16-v1.2.2`
-* `17-v1.2.2`
-* `18-v1.2.2`
-* `19-v1.2.2`
+* `15-v1.2.3`
+* `16-v1.2.3`
+* `17-v1.2.3`
+* `18-v1.2.3`
+* `19-v1.2.3`
 
 ### Nightly builds
 
