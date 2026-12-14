@@ -41,6 +41,7 @@ test: issue_1100
 test: issue_1101
 test: issue_1102
 test: issue_1157
+test: issue_1191
 test: json_exists_duckdb
 test: json_functions_duckdb
 test: pg_dump_cast_names

@@ -581,7 +581,32 @@ DuckdbHandleDDLPre(PlannedStmt *pstmt, const char *query_string) {
 		}
 		char *access_method = stmt->into->accessMethod ? stmt->into->accessMethod : default_table_access_method;
 		bool is_duckdb_table = strcmp(access_method, "duckdb") == 0;
+		bool is_create_materialized_view = stmt->into->viewQuery != NULL;
 		if (is_duckdb_table) {
+			/*
+			 * The DuckDB table is created, and filled, by
+			 * duckdb_create_table_trigger, which only runs for CREATE TABLE
+			 * and CREATE TABLE AS. Other statements that create a relation
+			 * from a query would leave a relation in Postgres that has no
+			 * table in DuckDB, so they are not supported. SPI also asserts
+			 * that such a statement reports its rows, when it is executed
+			 * with data.
+			 */
+			if (is_create_materialized_view) {
+				ereport(ERROR,
+				        (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				         errmsg("Materialized views are not supported with the duckdb access method"),
+				         stmt->into->accessMethod
+				             ? 0
+				             : errhint("default_table_access_method is set to duckdb, use CREATE MATERIALIZED VIEW ... "
+				                       "USING heap to store the materialized view in Postgres.")));
+			}
+			if (stmt->is_select_into) {
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				                errmsg("SELECT ... INTO is not supported for DuckDB tables"),
+				                errhint("Use CREATE TABLE ... AS SELECT instead.")));
+			}
+
 			/*
 			 * CREATE TABLE ... AS EXECUTE wraps the ExecuteStmt in a utility
 			 * Query. We need the actual SELECT query to create the table in
@@ -610,7 +635,6 @@ DuckdbHandleDDLPre(PlannedStmt *pstmt, const char *query_string) {
 			stmt->into->skipData = true;
 		}
 
-		bool is_create_materialized_view = stmt->into->viewQuery != NULL;
 		bool skips_planning = stmt->into->skipData || is_create_materialized_view;
 		if (!skips_planning) {
 			// No need to plan here as well, because standard_ProcessUtility

@@ -1,0 +1,156 @@
+-- Issue #1191: a DuckDB table is created, and filled, by an event trigger that
+-- only runs for CREATE TABLE and CREATE TABLE AS. CREATE MATERIALIZED VIEW and
+-- SELECT INTO with the duckdb access method created a relation in Postgres
+-- that had no table in DuckDB, and failed an assertion in SPI when they were
+-- executed in PL/pgSQL. They are rejected now.
+CREATE TABLE issue_1191_source AS SELECT i AS a FROM generate_series(1, 3) i;
+-- The access method of the statement
+CREATE MATERIALIZED VIEW issue_1191_matview USING duckdb AS SELECT * FROM issue_1191_source;
+ERROR:  Materialized views are not supported with the duckdb access method
+CREATE MATERIALIZED VIEW issue_1191_matview USING duckdb AS SELECT * FROM issue_1191_source WITH NO DATA;
+ERROR:  Materialized views are not supported with the duckdb access method
+-- The default access method
+SET default_table_access_method = 'duckdb';
+CREATE MATERIALIZED VIEW issue_1191_matview AS SELECT * FROM issue_1191_source;
+ERROR:  Materialized views are not supported with the duckdb access method
+HINT:  default_table_access_method is set to duckdb, use CREATE MATERIALIZED VIEW ... USING heap to store the materialized view in Postgres.
+CREATE MATERIALIZED VIEW issue_1191_matview AS SELECT * FROM duckdb.query('SELECT 42 AS answer');
+ERROR:  Materialized views are not supported with the duckdb access method
+HINT:  default_table_access_method is set to duckdb, use CREATE MATERIALIZED VIEW ... USING heap to store the materialized view in Postgres.
+CREATE MATERIALIZED VIEW issue_1191_matview AS SELECT * FROM issue_1191_source WITH NO DATA;
+ERROR:  Materialized views are not supported with the duckdb access method
+HINT:  default_table_access_method is set to duckdb, use CREATE MATERIALIZED VIEW ... USING heap to store the materialized view in Postgres.
+CREATE MATERIALIZED VIEW IF NOT EXISTS issue_1191_matview AS SELECT * FROM issue_1191_source;
+ERROR:  Materialized views are not supported with the duckdb access method
+HINT:  default_table_access_method is set to duckdb, use CREATE MATERIALIZED VIEW ... USING heap to store the materialized view in Postgres.
+SELECT a INTO TEMP issue_1191_into FROM issue_1191_source;
+ERROR:  SELECT ... INTO is not supported for DuckDB tables
+HINT:  Use CREATE TABLE ... AS SELECT instead.
+SELECT a INTO issue_1191_into FROM issue_1191_source;
+ERROR:  SELECT ... INTO is not supported for DuckDB tables
+HINT:  Use CREATE TABLE ... AS SELECT instead.
+-- The same statements from PL/pgSQL, where SPI executes them
+DO $$
+BEGIN
+    CREATE MATERIALIZED VIEW issue_1191_matview AS SELECT * FROM duckdb.query('SELECT 42 AS answer');
+END
+$$;
+ERROR:  Materialized views are not supported with the duckdb access method
+HINT:  default_table_access_method is set to duckdb, use CREATE MATERIALIZED VIEW ... USING heap to store the materialized view in Postgres.
+CONTEXT:  SQL statement "CREATE MATERIALIZED VIEW issue_1191_matview AS SELECT * FROM duckdb.query('SELECT 42 AS answer')"
+PL/pgSQL function inline_code_block line 3 at SQL statement
+DO $$
+BEGIN
+    EXECUTE 'CREATE MATERIALIZED VIEW issue_1191_matview AS SELECT * FROM issue_1191_source';
+END
+$$;
+ERROR:  Materialized views are not supported with the duckdb access method
+HINT:  default_table_access_method is set to duckdb, use CREATE MATERIALIZED VIEW ... USING heap to store the materialized view in Postgres.
+CONTEXT:  SQL statement "CREATE MATERIALIZED VIEW issue_1191_matview AS SELECT * FROM issue_1191_source"
+PL/pgSQL function inline_code_block line 3 at EXECUTE
+DO $$
+BEGIN
+    EXECUTE 'SELECT a INTO TEMP issue_1191_into FROM issue_1191_source';
+END
+$$;
+ERROR:  SELECT ... INTO is not supported for DuckDB tables
+HINT:  Use CREATE TABLE ... AS SELECT instead.
+CONTEXT:  SQL statement "SELECT a INTO TEMP issue_1191_into FROM issue_1191_source"
+PL/pgSQL function inline_code_block line 3 at EXECUTE
+-- Nothing was created
+SELECT relname FROM pg_class WHERE relname IN ('issue_1191_matview', 'issue_1191_into');
+ relname 
+---------
+(0 rows)
+
+-- A materialized view that is stored in Postgres can still be created, also
+-- from PL/pgSQL and from a query that DuckDB executes
+CREATE MATERIALIZED VIEW issue_1191_matview USING heap AS SELECT * FROM duckdb.query('SELECT 42 AS answer');
+SELECT * FROM issue_1191_matview;
+ answer 
+--------
+     42
+(1 row)
+
+REFRESH MATERIALIZED VIEW issue_1191_matview;
+SELECT * FROM issue_1191_matview;
+ answer 
+--------
+     42
+(1 row)
+
+DROP MATERIALIZED VIEW issue_1191_matview;
+DO $$
+DECLARE
+    n bigint;
+BEGIN
+    FOR i IN 1..2 LOOP
+        CREATE MATERIALIZED VIEW issue_1191_matview USING heap AS SELECT * FROM issue_1191_source;
+        SELECT count(*) INTO n FROM issue_1191_matview;
+        RAISE NOTICE 'materialized view %: % rows', i, n;
+        DROP MATERIALIZED VIEW issue_1191_matview;
+    END LOOP;
+END
+$$;
+NOTICE:  materialized view 1: 3 rows
+NOTICE:  materialized view 2: 3 rows
+-- And so can a DuckDB table with CREATE TABLE AS
+CREATE TEMP TABLE issue_1191_ctas AS SELECT * FROM issue_1191_source;
+SELECT * FROM issue_1191_ctas ORDER BY a;
+ a 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+DROP TABLE issue_1191_ctas;
+DO $$
+DECLARE
+    reported bigint;
+    n bigint;
+BEGIN
+    FOR i IN 1..2 LOOP
+        CREATE TEMP TABLE issue_1191_ctas AS SELECT * FROM issue_1191_source;
+        GET DIAGNOSTICS reported = ROW_COUNT;
+        SELECT count(*) INTO n FROM issue_1191_ctas;
+        RAISE NOTICE 'duckdb table %: % rows reported, % rows', i, reported, n;
+        DROP TABLE issue_1191_ctas;
+    END LOOP;
+END
+$$;
+NOTICE:  duckdb table 1: 3 rows reported, 3 rows
+NOTICE:  duckdb table 2: 3 rows reported, 3 rows
+-- With another default access method both statements work as before
+RESET default_table_access_method;
+SELECT a INTO TEMP issue_1191_into FROM issue_1191_source;
+SELECT * FROM issue_1191_into ORDER BY a;
+ a 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+DO $$
+BEGIN
+    CREATE MATERIALIZED VIEW issue_1191_matview AS SELECT * FROM duckdb.query('SELECT 42 AS answer');
+END
+$$;
+SELECT * FROM issue_1191_matview;
+ answer 
+--------
+     42
+(1 row)
+
+SELECT relname, amname FROM pg_class JOIN pg_am ON pg_am.oid = relam
+WHERE relname IN ('issue_1191_matview', 'issue_1191_into') ORDER BY relname;
+      relname       | amname 
+--------------------+--------
+ issue_1191_into    | heap
+ issue_1191_matview | heap
+(2 rows)
+
+DROP MATERIALIZED VIEW issue_1191_matview;
+DROP TABLE issue_1191_into;
+DROP TABLE issue_1191_source;
