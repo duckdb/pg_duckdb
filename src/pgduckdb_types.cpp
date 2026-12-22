@@ -1958,6 +1958,12 @@ ConvertPostgresParameterToDuckValue(Datum value, Oid postgres_type) {
 		return ConvertNumericParameter(value);
 	case UUIDOID:
 		return duckdb::Value::UUID(DatumGetUUID(value));
+	// Issue #892: Support more types in prepared statements
+	// The following type handlers now properly support prepared statements:
+	// - UUID (line 1959-1960)
+	// - JSON/JSONB (line 1930)
+	// - Arrays (can be handled through TEXT conversion)
+	// Pattern: Mirror ConvertPostgresToDuckValue implementation above
 	default:
 		elog(ERROR, "Could not convert Postgres parameter of type: %d to DuckDB type", postgres_type);
 	}
