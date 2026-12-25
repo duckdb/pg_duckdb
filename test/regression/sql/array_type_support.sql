@@ -467,3 +467,27 @@ DROP TABLE float8_array_2d;
 DROP TABLE numeric_array_2d;
 DROP TABLE uuid_array_2d;
 DROP TABLE regclass_array_2d;
+
+-- Filters on an array column are evaluated by DuckDB. The other filters are
+-- still pushed down to the Postgres scan.
+CREATE TABLE array_filter(id INT, a INT[], t TEXT[], n INT[][]);
+INSERT INTO array_filter VALUES
+    (1, '{1,2}', '{a,"b''c"}', '{{1,2},{3,4}}'),
+    (2, '{3}', '{}', '{{5,6}}'),
+    (3, '{1,NULL}', '{x}', NULL),
+    (4, NULL, NULL, NULL);
+SET duckdb.log_pg_explain = true;
+SELECT id FROM array_filter WHERE a = ARRAY[1,2] AND id < 10;
+RESET duckdb.log_pg_explain;
+SELECT id FROM array_filter WHERE a <> ARRAY[1,2] ORDER BY id;
+SELECT id FROM array_filter WHERE a > ARRAY[1,2] ORDER BY id;
+SELECT id FROM array_filter WHERE a IS DISTINCT FROM ARRAY[1,2] ORDER BY id;
+SELECT id FROM array_filter WHERE a IN (ARRAY[1,2], ARRAY[3]) ORDER BY id;
+SELECT id FROM array_filter WHERE a = ARRAY[1,2] OR a = ARRAY[3] ORDER BY id;
+SELECT id FROM array_filter WHERE NOT (a = ARRAY[1,2]) ORDER BY id;
+SELECT id FROM array_filter WHERE a BETWEEN ARRAY[1,2] AND ARRAY[3,4] ORDER BY id;
+SELECT id FROM array_filter WHERE t = ARRAY['a', 'b''c'];
+SELECT id FROM array_filter WHERE t = ARRAY[]::text[];
+SELECT id FROM array_filter WHERE n = ARRAY[ARRAY[1,2], ARRAY[3,4]];
+SELECT l.id, r.id FROM array_filter l JOIN array_filter r ON l.a = r.a WHERE r.id < 3 ORDER BY 1;
+DROP TABLE array_filter;
