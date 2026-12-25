@@ -409,6 +409,16 @@ pgduckdb_fdw_validator(PG_FUNCTION_ARGS) {
 	using namespace pgduckdb::pg;
 	Oid catalog = PG_GETARG_OID(1);
 
+	if (IsBinaryUpgrade) {
+		/*
+		 * The options that pg_upgrade restores were already validated in the
+		 * old cluster. We can't validate them again, because the utility hook
+		 * that records the server does nothing during the upgrade (see
+		 * IsExtensionRegistered).
+		 */
+		PG_RETURN_VOID();
+	}
+
 	if (catalog == AttributeRelationId) {
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 		                errmsg("The columns of a duckdb foreign table do not take options")));
