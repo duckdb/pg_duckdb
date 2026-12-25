@@ -8378,7 +8378,7 @@ get_parameter(Param *param, deparse_context *context)
 	/*
 	 * Not PARAM_EXEC, or couldn't find referent: just print $N.
 	 */
-	appendStringInfo(context->buf, "$%d", param->paramid);
+	pgduckdb_append_parameter(context->buf, param);
 }
 
 /*

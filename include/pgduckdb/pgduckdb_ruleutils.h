@@ -22,6 +22,7 @@ bool pgduckdb_is_unresolved_type(Oid type_oid);
 bool pgduckdb_is_fake_type(Oid type_oid);
 int32 pgduckdb_length_coercion_cast_typmod(FuncExpr *expr, int32 typmod);
 void pgduckdb_apply_length_coercion(StringInfo buf, int cast_start, FuncExpr *expr, int32 typmod);
+void pgduckdb_append_parameter(StringInfo buf, const Param *param);
 bool pgduckdb_var_is_duckdb_row(Var *var);
 bool pgduckdb_func_returns_duckdb_row(RangeTblFunction *rtfunc);
 Var *pgduckdb_duckdb_subscript_var(Expr *expr);

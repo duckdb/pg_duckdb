@@ -49,6 +49,7 @@ test: materialized_view
 test: non_superuser
 test: postgres_insert_select
 test: prepare
+test: parameter_types
 test: projection_pushdown_unsupported_type
 test: query_filter
 test: read_functions
