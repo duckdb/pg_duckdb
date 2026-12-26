@@ -8,6 +8,7 @@ Complete documentation for the pg_duckdb PostgreSQL extension.
 |-------|-------------|
 | [**Functions**](functions.md) | Complete reference for all available functions |
 | [**Syntax Guide & Gotchas**](gotchas_and_syntax.md) | Quick reference for common SQL patterns and things to know |
+| [**Foreign Tables**](foreign_tables.md) | Give data lake files a name and columns in Postgres |
 | [**Types**](types.md) | Supported data types and type mappings |
 | [**Extensions**](extensions.md) | DuckDB extension installation and usage |
 | [**Settings**](settings.md) | Configuration options and parameters |
