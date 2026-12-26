@@ -524,6 +524,14 @@ pgduckdb_show_type(Const *constval, int original_showtype) {
 	if (pgduckdb_is_fake_type(constval->consttype)) {
 		return -1;
 	}
+
+	/*
+	 * DuckDB has no unknown type. Untyped constants still have it in the
+	 * SELECT of an INSERT ... SELECT.
+	 */
+	if (constval->consttype == UNKNOWNOID) {
+		return -1;
+	}
 	return original_showtype;
 }
 
