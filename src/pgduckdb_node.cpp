@@ -247,11 +247,17 @@ FetchChunk(DuckdbScanState *state) {
 	// running that work. So this executes the tasks itself.
 	auto &stream = *state->query_stream;
 	duckdb::unique_ptr<duckdb::DataChunk> chunk;
+	if (state->dispatch_scope) {
+		state->dispatch_scope->SetSuspended(false);
+	}
 	while (true) {
 		pgduckdb::MainThreadDispatcher::ProcessPending();
 		auto result_state = stream.TryFetch(chunk);
 		if (chunk) {
 			chunk->Flatten();
+			if (state->dispatch_scope) {
+				state->dispatch_scope->SetSuspended(true);
+			}
 			return chunk;
 		}
 		if (result_state == duckdb::QueryResultState::FINISHED) {
@@ -279,6 +285,9 @@ FetchChunk(DuckdbScanState *state) {
 
 static void
 ExecuteQuery(DuckdbScanState *state) {
+	// Planning the query checked this too, but a cursor only executes its query at the first fetch
+	pgduckdb::CheckNotInSubTransaction();
+
 	auto &prepared = *state->prepared_statement;
 	auto pg_params = state->params;
 	const auto num_params = pg_params ? pg_params->numParams : 0;
@@ -385,6 +394,7 @@ ExecuteQuery(DuckdbScanState *state) {
 			state->query_stream = duckdb::make_uniq<duckdb::QueryResultStream<>>(std::move(pending));
 			// DuckDB threads keep executing the query while the result is streamed
 			state->dispatch_scope = std::move(dispatch_scope);
+			state->dispatch_scope->SetSuspended(true);
 		} else {
 			// The result is complete, DuckDB doesn't use the Postgres scans of the query anymore
 			dispatch_scope->Close();
@@ -539,16 +549,9 @@ Duckdb_ExecCustomScan(CustomScanState *node) {
 
 static void
 Duckdb_EndCustomScan_Cpp(CustomScanState *node) {
-	{
-		CancelInterruptsHoldoffGuard cancel_holdoff_guard;
-		DuckdbScanState *duckdb_scan_state = (DuckdbScanState *)node;
-		CleanupDuckdbScanState(duckdb_scan_state);
-	}
-
-	auto err = pgduckdb::FindAndResetPendingError();
-	if (!err.empty() && QueryCancelHoldoffCount == 0) {
-		throw duckdb::Exception(duckdb::ExceptionType::EXECUTOR, err);
-	}
+	CancelInterruptsHoldoffGuard cancel_holdoff_guard;
+	DuckdbScanState *duckdb_scan_state = (DuckdbScanState *)node;
+	CleanupDuckdbScanState(duckdb_scan_state);
 }
 
 void

@@ -24,5 +24,5 @@ void AutocommitSingleStatementQueries();
 void MarkStatementNotTopLevel();
 void SetStatementTopLevel(bool top_level);
 bool IsStatementTopLevel();
-std::string FindAndResetPendingError();
+void CheckNotInSubTransaction();
 } // namespace pgduckdb

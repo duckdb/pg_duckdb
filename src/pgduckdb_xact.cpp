@@ -1,4 +1,5 @@
 #include <unordered_map>
+#include <vector>
 
 #include "duckdb/common/exception.hpp"
 #include "pgduckdb/pgduckdb_ddl.hpp"
@@ -11,23 +12,12 @@
 
 #include "pgduckdb/pg/transactions.hpp"
 #include "pgduckdb/utility/cpp_wrapper.hpp"
-
-extern "C" {
-extern bool ExitOnAnyError;
-}
+#include "pgduckdb/utility/main_thread_dispatcher.hpp"
 
 namespace pgduckdb {
 
 static CommandId next_expected_command_id = FirstCommandId;
 static bool top_level_statement = true;
-static std::string pending_error;
-
-std::string
-FindAndResetPendingError() {
-	auto prev = pending_error;
-	pending_error = "";
-	return prev;
-}
 
 namespace pg {
 
@@ -279,6 +269,22 @@ TruncateOnCommitDeleteRowsTables() {
 	}
 }
 
+/*
+ * State of the statements that are being executed. They reset it when they
+ * finish, but not when they fail. At the end of the transaction we reset it
+ * ourselves, and when a subtransaction aborts we have to restore the state from
+ * its start: otherwise e.g. every DuckDB query after an error that was caught
+ * would seem to be executed inside a function.
+ */
+struct StatementState {
+	int64_t executor_nest_level;
+	DDLType top_level_duckdb_ddl_type;
+	bool force_allow_writes;
+};
+
+/* The state at the start of every open subtransaction, innermost last */
+static std::vector<StatementState> subxact_statement_states;
+
 static void
 DuckdbXactCallback_Cpp(XactEvent event) {
 	/*
@@ -289,6 +295,7 @@ DuckdbXactCallback_Cpp(XactEvent event) {
 	top_level_duckdb_ddl_type = DDLType::NONE;
 	executor_nest_level = 0;
 	on_commit_delete_rows_done = false;
+	subxact_statement_states.clear();
 
 	/* If DuckDB is not initialized there's no need to do anything */
 	if (!DuckDBManager::IsInitialized()) {
@@ -377,30 +384,64 @@ DuckdbXactCallback(XactEvent event, void * /*arg*/) {
 }
 
 /*
- * Throws an error when starting a new subtransaction in a DuckDB transaction.
- * Existing subtransactions are handled at creation of the DuckDB connection.
- * Throwing here for every event type is problematic, because that would also
- * cause a failure in the resulting savepoint abort event. Which in turn would
- * cause the postgres error stack to overflow.
+ * Throws an error if we're in a subtransaction, i.e. after a SAVEPOINT or in a
+ * PL/pgSQL block with an EXCEPTION clause.
+ *
+ * DuckDB has no savepoints, so when Postgres rolls back a subtransaction, the
+ * changes that DuckDB made in it can't be rolled back. By not running any
+ * DuckDB query in a subtransaction, all the changes of the DuckDB transaction
+ * are older than the subtransaction, and there is nothing to roll back.
+ */
+void
+CheckNotInSubTransaction() {
+	if (IsSubTransaction()) {
+		throw duckdb::NotImplementedException("SAVEPOINT and subtransactions are not supported in DuckDB");
+	}
+}
+
+/*
+ * It's fine to start a subtransaction in a transaction that used DuckDB, see
+ * CheckNotInSubTransaction. We should avoid to throw an error here: since
+ * Postgres 17 an error while starting the subtransaction of a PL/pgSQL block
+ * with an EXCEPTION clause is a FATAL one, that terminates the backend.
+ *
+ * There's one case where we have to. A streamed DuckDB result, e.g. of a
+ * cursor, can have Postgres scans that are still running. Their parallel
+ * workers, parallel mode and buffer pins belong to the current transaction
+ * level, and Postgres does not allow to release them at a different one, which
+ * is what would happen if the cursor is fetched from or closed in the
+ * subtransaction.
  */
 static void
 DuckdbSubXactCallback_Cpp(SubXactEvent event) {
-	if (!DuckDBManager::IsInitialized()) {
-		return;
-	}
-
-	auto connection = DuckDBManager::GetConnectionUnsafe();
-	auto &context = *connection->context;
-	if (!context.transaction.HasActiveTransaction()) {
-		return;
-	}
-
-	if (event == SUBXACT_EVENT_START_SUB) {
-		if (ExitOnAnyError) {
-			pending_error = "SAVEPOINT is not supported in DuckDB";
-		} else {
-			throw duckdb::NotImplementedException("SAVEPOINT is not supported in DuckDB");
+	switch (event) {
+	case SUBXACT_EVENT_START_SUB:
+		/* Before the check, because Postgres aborts the subtransaction if that fails */
+		subxact_statement_states.push_back({executor_nest_level, top_level_duckdb_ddl_type, pg::force_allow_writes});
+		if (MainThreadDispatcher::HasSuspendedCleanups()) {
+			throw duckdb::NotImplementedException("SAVEPOINT and subtransactions are not supported while the result of "
+			                                      "a DuckDB query that scans a Postgres table is being streamed");
 		}
+		break;
+
+	case SUBXACT_EVENT_COMMIT_SUB:
+		if (!subxact_statement_states.empty()) {
+			subxact_statement_states.pop_back();
+		}
+		break;
+
+	case SUBXACT_EVENT_ABORT_SUB:
+		if (!subxact_statement_states.empty()) {
+			auto &state = subxact_statement_states.back();
+			executor_nest_level = state.executor_nest_level;
+			top_level_duckdb_ddl_type = state.top_level_duckdb_ddl_type;
+			pg::force_allow_writes = state.force_allow_writes;
+			subxact_statement_states.pop_back();
+		}
+		break;
+
+	default:
+		break;
 	}
 }
 

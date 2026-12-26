@@ -14,6 +14,7 @@
 #include "pgduckdb/scan/postgres_worker_batch.hpp"
 #include "pgduckdb/pgduckdb_types.hpp"
 #include "pgduckdb/pgduckdb_utils.hpp"
+#include "pgduckdb/pgduckdb_xact.hpp"
 #include "pgduckdb/pg/locale.hpp"
 #include "pgduckdb/pg/memory.hpp"
 #include "pgduckdb/pg/relations.hpp"
@@ -457,6 +458,9 @@ PostgresScanGlobalState::PostgresScanGlobalState(Snapshot _snapshot, Relation _r
 	// Setting up the scan runs Postgres code, e.g. the planner and executor hooks of other extensions, and can start
 	// Postgres parallel workers. So it happens on the main thread (see MainThreadDispatcher).
 	RunPostgresOnMainThread("PostgresScanGlobalState", [&]() {
+		// Fetching from a streamed result in a subtransaction can start a scan that the query didn't need before. It
+		// could outlive the subtransaction, see DuckdbSubXactCallback_Cpp.
+		CheckNotInSubTransaction();
 		ConstructTableScanQuery(input);
 		table_reader_global_state = duckdb::make_shared_ptr<PostgresTableReader>();
 		// DuckDB doesn't always finish the scan, e.g. for a LIMIT, and can destroy it on any of its threads. So the

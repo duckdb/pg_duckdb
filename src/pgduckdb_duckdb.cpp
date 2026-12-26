@@ -446,15 +446,12 @@ DuckDBManager::CreateConnection() {
 duckdb::Connection *
 DuckDBManager::GetConnection(bool force_transaction) {
 	pgduckdb::RequireDuckdbExecution();
+	CheckNotInSubTransaction();
 
 	auto &instance = Get();
 	auto &context = *instance.connection->context;
 
 	if (!context.transaction.HasActiveTransaction()) {
-		if (IsSubTransaction()) {
-			throw duckdb::NotImplementedException("SAVEPOINT and subtransactions are not supported in DuckDB");
-		}
-
 		if (force_transaction || pg::IsInTransactionBlock()) {
 			/*
 			 * We only want to open a new DuckDB transaction if we're already

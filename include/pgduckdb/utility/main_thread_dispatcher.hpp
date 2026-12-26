@@ -87,6 +87,12 @@ public:
 	static void SetExiting();
 
 	/*
+	 * Whether a suspended scope (see Scope::SetSuspended) has cleanup functions, i.e. whether DuckDB still uses
+	 * Postgres resources of a query that isn't executing right now. Must be called on the main thread.
+	 */
+	static bool HasSuspendedCleanups();
+
+	/*
 	 * While a Scope is open, the main thread drives the execution of a DuckDB query and runs the work that DuckDB
 	 * threads queue (it has to call ProcessPending() regularly). Scopes can be nested.
 	 *
@@ -140,6 +146,12 @@ public:
 		void MarkQueryFailed();
 
 		/*
+		 * Sets whether the main thread stopped driving the query, although it isn't done: the result is streamed,
+		 * and Postgres runs other code until it needs the next rows.
+		 */
+		void SetSuspended(bool suspended);
+
+		/*
 		 * The innermost open scope, or nullptr. Must be called on the main thread.
 		 */
 		static Scope *Current();
@@ -147,8 +159,11 @@ public:
 		duckdb::ClientContext &context;
 
 	private:
+		friend class MainThreadDispatcher;
+
 		bool accepting;
 		bool query_failed;
+		bool suspended;
 		std::vector<std::function<void(bool query_failed)>> cleanups;
 	};
 

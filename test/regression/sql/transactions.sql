@@ -64,10 +64,12 @@ INSERT INTO t VALUES (3);
 ROLLBACK TO SAVEPOINT my_savepoint;
 COMMIT;
 
--- But savepoints are not allowed in DuckDB transactions
+-- They are also allowed in DuckDB transactions, but DuckDB can't be used after
+-- one (see also issue_761)
 BEGIN;
 INSERT INTO t_ddb VALUES (2);
 SAVEPOINT my_savepoint;
+INSERT INTO t_ddb VALUES (3);
 ROLLBACK;;
 
 -- Also not already started ones
