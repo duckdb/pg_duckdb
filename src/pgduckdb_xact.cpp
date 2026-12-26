@@ -18,6 +18,7 @@ namespace pgduckdb {
 
 static CommandId next_expected_command_id = FirstCommandId;
 static bool top_level_statement = true;
+static bool running_procedural_code = false;
 
 namespace pg {
 
@@ -157,6 +158,19 @@ IsStatementTopLevel() {
 }
 
 /*
+ * Sets whether a DO block or a procedure is running, and returns the previous
+ * value. The code of these can commit or roll back the transaction. That
+ * doesn't make the statements in it top level ones, unlike at the end of any
+ * other transaction.
+ */
+bool
+SetRunningProceduralCode(bool running) {
+	bool prev_running = running_procedural_code;
+	running_procedural_code = running;
+	return prev_running;
+}
+
+/*
  * Trigger Postgres to autocommit single statement queries.
  *
  * We use this as an optimization to avoid the overhead of starting and
@@ -291,7 +305,7 @@ DuckdbXactCallback_Cpp(XactEvent event) {
 	 * We're in a committing phase. Some global variables we modify even when
 	 * we're not using DuckDB execution. So we always reset those.
 	 */
-	top_level_statement = true;
+	top_level_statement = !running_procedural_code;
 	top_level_duckdb_ddl_type = DDLType::NONE;
 	executor_nest_level = 0;
 	on_commit_delete_rows_done = false;

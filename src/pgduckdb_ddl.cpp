@@ -12,6 +12,8 @@ extern "C" {
 #include "postgres.h"
 #include "access/tableam.h"
 #include "access/relation.h"
+#include "catalog/pg_language.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "commands/defrem.h"
 #include "commands/event_trigger.h"
@@ -1390,6 +1392,31 @@ CheckPreparedStatementResultTypes(const char *name) {
 	}
 }
 
+/*
+ * Whether the statement runs code that can execute multiple other statements in
+ * a single transaction, i.e. a DO block or a CALL of a procedure. Procedures
+ * written in C are an exception, because some of ours, like
+ * duckdb.recycle_ddb(), need to know whether the CALL is at the top level.
+ */
+static bool
+RunsProceduralCode(Node *parsetree) {
+	if (IsA(parsetree, DoStmt)) {
+		return true;
+	}
+	if (!IsA(parsetree, CallStmt)) {
+		return false;
+	}
+
+	HeapTuple tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(castNode(CallStmt, parsetree)->funcexpr->funcid));
+	if (!HeapTupleIsValid(tuple)) {
+		/* Postgres raises the error for this */
+		return false;
+	}
+	Oid language = ((Form_pg_proc)GETSTRUCT(tuple))->prolang;
+	ReleaseSysCache(tuple);
+	return language != ClanguageId && language != INTERNALlanguageId;
+}
+
 static void
 DuckdbUtilityHook_Cpp(PlannedStmt *pstmt, const char *query_string, bool read_only_tree, ProcessUtilityContext context,
                       ParamListInfo params, struct QueryEnvironment *query_env, DestReceiver *dest,
@@ -1447,7 +1474,21 @@ DuckdbUtilityHook_Cpp(PlannedStmt *pstmt, const char *query_string, bool read_on
 	 */
 	int64 prev_ctas_inserted_rows = ctas_inserted_rows;
 	ctas_inserted_rows = -1;
-	prev_process_utility_hook(pstmt, query_string, read_only_tree, context, params, query_env, dest, qc);
+	if (RunsProceduralCode(parsetree)) {
+		/*
+		 * Even if this statement is at the top level, the ones that it executes
+		 * are not. DuckDB would commit each of them right away otherwise.
+		 */
+		pgduckdb::SetStatementTopLevel(false);
+		bool prev_running = pgduckdb::SetRunningProceduralCode(true);
+		PG_TRY();
+		{ prev_process_utility_hook(pstmt, query_string, read_only_tree, context, params, query_env, dest, qc); }
+		PG_FINALLY();
+		{ pgduckdb::SetRunningProceduralCode(prev_running); }
+		PG_END_TRY();
+	} else {
+		prev_process_utility_hook(pstmt, query_string, read_only_tree, context, params, query_env, dest, qc);
+	}
 	if (ctas_inserted_rows >= 0 && qc) {
 		/*
 		 * We told Postgres to create the DuckDB table without data and

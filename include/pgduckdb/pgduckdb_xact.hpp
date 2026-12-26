@@ -24,5 +24,6 @@ void AutocommitSingleStatementQueries();
 void MarkStatementNotTopLevel();
 void SetStatementTopLevel(bool top_level);
 bool IsStatementTopLevel();
+bool SetRunningProceduralCode(bool running);
 void CheckNotInSubTransaction();
 } // namespace pgduckdb

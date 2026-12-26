@@ -2,6 +2,8 @@
 
 Multi-statement transactions are supported in pg_duckdb. There is one important restriction on this though, which is currently necessary to ensure the expected ACID guarantees: You cannot write to both a Postgres table and a DuckDB table in the same transaction.
 
+The statements of a function, a procedure or a `DO` block are executed in a single transaction too, so the same restriction applies to them. Procedures and `DO` blocks can use `COMMIT` between the writes to a DuckDB table and the ones to a Postgres table.
+
 Similarly you are allowed to do DDL (like `CREATE`/`DROP TABLE`) on DuckDB tables inside a transaction, but it's not allowed to combine such statements with DDL involving Postgres objects.
 
 ## Savepoints
