@@ -36,6 +36,7 @@ test: issue_881
 test: issue_975
 test: issue_976
 test: issue_1028
+test: issue_1066
 test: issue_1099
 test: issue_1100
 test: issue_1101

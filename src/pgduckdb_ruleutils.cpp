@@ -1506,7 +1506,7 @@ pgduckdb_get_alter_tabledef(Oid relation_oid, AlterTableStmt *alter_stmt) {
 }
 
 /*
- * Recursively check Const nodes and Var nodes for handling more complex DEFAULT clauses
+ * Recursively check Const, Var and Param nodes for handling more complex DEFAULT clauses
  */
 bool
 pgduckdb_is_not_default_expr(Node *node, void *context) {
@@ -1514,7 +1514,7 @@ pgduckdb_is_not_default_expr(Node *node, void *context) {
 		return false;
 	}
 
-	if (IsA(node, Var)) {
+	if (IsA(node, Var) || IsA(node, Param)) {
 		return true;
 	} else if (IsA(node, Const)) {
 		/* If location is -1, it comes from the DEFAULT clause */
@@ -1529,6 +1529,31 @@ pgduckdb_is_not_default_expr(Node *node, void *context) {
 #else
 	return expression_tree_walker(node, (bool (*)())((void *)pgduckdb_is_not_default_expr), context);
 #endif
+}
+
+/*
+ * Checks if the columns that are produced by the source of an INSERT, a SELECT
+ * or a multi-row VALUES, differ from the expressions that are assigned to the
+ * target columns. DuckDB matches the two by position, but the Postgres rewriter
+ * sorts the target list in the order of the table columns, while the source
+ * keeps the order in which the user wrote the columns. The parser also replaces
+ * references to untyped constants and parameters in the source by a copy of
+ * them, so these do not tell which source column they come from.
+ */
+bool
+pgduckdb_insert_source_needs_reorder(List *exprs, RangeTblEntry *source_rte) {
+	AttrNumber attno = 0;
+
+	foreach_ptr(Node, expr, exprs) {
+		Node *source_expr = strip_implicit_coercions(expr);
+
+		attno++;
+		if (!IsA(source_expr, Var) || castNode(Var, source_expr)->varattno != attno) {
+			return true;
+		}
+	}
+
+	return attno != list_length(source_rte->eref->colnames);
 }
 
 bool

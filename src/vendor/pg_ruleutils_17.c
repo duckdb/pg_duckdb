@@ -6780,7 +6780,33 @@ get_insert_query_def(Query *query, deparse_context *context,
 			appendStringInfoString(buf, "OVERRIDING USER VALUE ");
 	}
 
-	if (select_rte)
+	if ((select_rte || values_rte) &&
+		pgduckdb_insert_source_needs_reorder(strippedexprs, select_rte ? select_rte : values_rte))
+	{
+		/*
+		 * The source produces its columns in another order than the column
+		 * list above: select them in the order of the column list.
+		 */
+		appendStringInfoString(buf, "SELECT ");
+		get_rule_list_toplevel(strippedexprs, context, false);
+		appendStringInfoString(buf, " FROM ");
+		get_from_clause_item((Node *) linitial(query->jointree->fromlist),
+							 query, context);
+
+		if (values_rte)
+		{
+			/* DuckDB names the columns of VALUES differently than Postgres */
+			sep = "(";
+			foreach(l, values_rte->eref->colnames)
+			{
+				appendStringInfo(buf, "%s%s", sep,
+								 quote_identifier(strVal(lfirst(l))));
+				sep = ", ";
+			}
+			appendStringInfoChar(buf, ')');
+		}
+	}
+	else if (select_rte)
 	{
 		/* Add the SELECT */
 		get_query_def(select_rte->subquery, buf, context->namespaces, NULL,
