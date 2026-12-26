@@ -236,6 +236,21 @@ BuildDuckdbOnlyFunctions() {
  */
 bool
 IsExtensionRegistered() {
+	/*
+	 * pg_upgrade restores the schema of the old cluster into a server in binary
+	 * upgrade mode. That creates an empty pg_duckdb extension and then every
+	 * object of it with a separate command, not with the extension script. So
+	 * for a large part of the restore the extension exists, but objects like the
+	 * "duckdb" access method and the duckdb.tables table don't. All we should do
+	 * then is let Postgres recreate the catalog entries: everything that is
+	 * restored was already checked in the old cluster, and nothing should be
+	 * created in DuckDB or MotherDuck again. So act like the extension is not
+	 * installed until the upgrade is done.
+	 */
+	if (IsBinaryUpgrade) {
+		return false;
+	}
+
 	if (cache.valid) {
 		return cache.installed;
 	} else if (cache.initializing) {
