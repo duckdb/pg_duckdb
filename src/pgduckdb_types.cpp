@@ -456,15 +456,19 @@ ConvertNumeric(const duckdb::Value &ddb_value, idx_t scale, NumericVar &result) 
 	// note that while it is technically possible to leave out zeros here this adds even more complications
 	// so we just always write digits for the full "scale", even if not strictly required
 	idx_t fractional_ndigits = (scale + DEC_DIGITS - 1) / DEC_DIGITS;
-	// fractional digits are LEFT aligned (for some unknown reason)
-	// that means if we write ".12" with a scale of 2 we actually need to write "1200", instead of "12"
-	// this means we need to "correct" the number 12 by multiplying by 100 in this case
-	// this correction factor is the "number of digits to the next full number"
-	int32_t correction = fractional_ndigits * DEC_DIGITS - scale;
-	fractional_part *= UT(OP::GetPowerOfTen(correction));
+	// Fractional digits are LEFT aligned: ".12" with a scale of 2 is stored as the group "1200", not as "12". So the
+	// last group has to be padded with zeros up to DEC_DIGITS. Only that group is multiplied, because multiplying the
+	// whole fractional part overflows if the scale is close to the maximum of the type, e.g. for DECIMAL(9, 9).
+	idx_t padding = fractional_ndigits * DEC_DIGITS - scale;
 	for (idx_t i = 0; i < fractional_ndigits; i++) {
-		fractional_digits[i] = uint16_t(fractional_part % NBASE);
-		fractional_part /= NBASE;
+		if (i == 0 && padding > 0) {
+			UT group_size = UT(OP::GetPowerOfTen(DEC_DIGITS - padding));
+			fractional_digits[i] = uint16_t(fractional_part % group_size) * uint16_t(OP::GetPowerOfTen(padding));
+			fractional_part /= group_size;
+		} else {
+			fractional_digits[i] = uint16_t(fractional_part % UT(NBASE));
+			fractional_part /= UT(NBASE);
+		}
 	}
 
 	result.ndigits = integral_ndigits + fractional_ndigits;
