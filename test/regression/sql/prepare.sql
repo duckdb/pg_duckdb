@@ -113,6 +113,31 @@ RESET duckdb.convert_unsupported_numeric_to_double;
 DEALLOCATE ALL;
 DROP TABLE prepare_float, prepare_numeric;
 
+-- Infinite dates and timestamps
+CREATE TABLE prepare_infinity(id int, d date, ts timestamp, tstz timestamptz);
+INSERT INTO prepare_infinity VALUES
+    (1, '-infinity', '-infinity', '-infinity'), (2, '2024-01-01', '2024-01-01', '2024-01-01'),
+    (3, 'infinity', 'infinity', 'infinity');
+PREPARE infinity_date(date) AS SELECT id FROM prepare_infinity WHERE d = $1 OR d > $1 ORDER BY id;
+EXECUTE infinity_date('infinity');
+EXECUTE infinity_date('-infinity');
+PREPARE infinity_timestamp(timestamp) AS SELECT id FROM prepare_infinity WHERE ts <= $1 ORDER BY id;
+EXECUTE infinity_timestamp('infinity');
+EXECUTE infinity_timestamp('-infinity');
+PREPARE infinity_timestamptz(timestamptz) AS SELECT id FROM prepare_infinity WHERE tstz <= $1 ORDER BY id;
+EXECUTE infinity_timestamptz('infinity');
+EXECUTE infinity_timestamptz('-infinity');
+-- Not only when Postgres evaluates the filter
+PREPARE infinity_constant(date, timestamp, timestamptz) AS
+    SELECT id FROM prepare_infinity WHERE '2024-01-01'::date < $1 AND '2024-01-01'::timestamp < $2 AND
+                                          '2024-01-01'::timestamptz < $3 ORDER BY id;
+EXECUTE infinity_constant('infinity', 'infinity', 'infinity');
+EXECUTE infinity_constant('infinity', 'infinity', '-infinity');
+-- Timestamps that DuckDB doesn't support are rejected, like in a column
+EXECUTE infinity_timestamp('294276-12-31');
+DEALLOCATE ALL;
+DROP TABLE prepare_infinity;
+
 -- Prepared statements can't return columns whose type is only known when
 -- DuckDB executes the query (#1018)
 PREPARE duckdb_columns AS SELECT r['upper'], r['LOWER'] FROM read_parquet('../../data/uppercase.parquet') r;

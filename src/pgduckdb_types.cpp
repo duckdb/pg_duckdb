@@ -1742,68 +1742,50 @@ AppendJsonb(duckdb::Vector &result, Datum value, idx_t offset) {
 	data[offset] = duckdb::StringVector::AddString(result, json_str, str->len);
 }
 
-static void
-AppendDate(duckdb::Vector &result, Datum value, idx_t offset) {
+/*
+ * The infinite dates and timestamps have different values in Postgres and DuckDB, so they can't be converted by adding
+ * the difference between the epochs.
+ */
+static duckdb::date_t
+DatumGetDuckDate(Datum value) {
 	auto date = DatumGetDateADT(value);
 	if (date == DATEVAL_NOBEGIN) {
-		// -infinity value is different between PG and duck
-		Append<duckdb::date_t>(result, duckdb::date_t::ninfinity(), offset);
-		return;
+		return duckdb::date_t::ninfinity();
 	}
 	if (date == DATEVAL_NOEND) {
-		Append<duckdb::date_t>(result, duckdb::date_t::infinity(), offset);
-		return;
+		return duckdb::date_t::infinity();
 	}
-
-	Append<duckdb::date_t>(result, duckdb::date_t(static_cast<int32_t>(date + PGDUCKDB_DUCK_DATE_OFFSET)), offset);
+	return duckdb::date_t(static_cast<int32_t>(date + PGDUCKDB_DUCK_DATE_OFFSET));
 }
 
-static void
-AppendTimestamp(duckdb::Vector &result, Datum value, idx_t offset) {
-	int64_t timestamp = static_cast<int64_t>(DatumGetTimestamp(value));
+/* Timestamp and TimestampTz have the same representation, type_name is only used in the error */
+static duckdb::timestamp_t
+ConvertTimestamp(int64_t timestamp, const char *type_name) {
 	if (timestamp == DT_NOBEGIN) {
-		// -infinity value is different between PG and duck
-		Append<duckdb::timestamp_t>(result, duckdb::timestamp_t::ninfinity(), offset);
-		return;
+		return duckdb::timestamp_t::ninfinity();
 	}
 	if (timestamp == DT_NOEND) {
-		Append<duckdb::timestamp_t>(result, duckdb::timestamp_t::infinity(), offset);
-		return;
+		return duckdb::timestamp_t::infinity();
 	}
 
 	// Bounds Check
 	if (!ValidTimestampOrTimestampTz(timestamp + PGDUCKDB_DUCK_TIMESTAMP_OFFSET))
 		throw duckdb::OutOfRangeException(
-		    "The Timestamp value should be between min and max value (%s <-> %s)",
+		    "The %s value should be between min and max value (%s <-> %s)", type_name,
 		    duckdb::Timestamp::ToString(static_cast<duckdb::timestamp_t>(PGDUCKDB_MIN_TIMESTAMP_VALUE)),
 		    duckdb::Timestamp::ToString(static_cast<duckdb::timestamp_t>(PGDUCKDB_MAX_TIMESTAMP_VALUE)));
 
-	Append<duckdb::timestamp_t>(result, duckdb::timestamp_t(timestamp + PGDUCKDB_DUCK_TIMESTAMP_OFFSET), offset);
+	return duckdb::timestamp_t(timestamp + PGDUCKDB_DUCK_TIMESTAMP_OFFSET);
 }
 
-static void
-AppendTimestampTz(duckdb::Vector &result, Datum value, idx_t offset) {
-	int64_t timestamp = static_cast<int64_t>(DatumGetTimestampTz(value));
-	if (timestamp == DT_NOBEGIN) {
-		// -infinity value is different between PG and duck
-		Append<duckdb::timestamp_tz_t>(result, static_cast<duckdb::timestamp_tz_t>(duckdb::timestamp_t::ninfinity()),
-		                               offset);
-		return;
-	}
-	if (timestamp == DT_NOEND) {
-		Append<duckdb::timestamp_tz_t>(result, static_cast<duckdb::timestamp_tz_t>(duckdb::timestamp_t::infinity()),
-		                               offset);
-		return;
-	}
+static duckdb::timestamp_t
+DatumGetDuckTimestamp(Datum value) {
+	return ConvertTimestamp(static_cast<int64_t>(DatumGetTimestamp(value)), "Timestamp");
+}
 
-	// Bounds Check
-	if (!ValidTimestampOrTimestampTz(timestamp + PGDUCKDB_DUCK_TIMESTAMP_OFFSET))
-		throw duckdb::OutOfRangeException(
-		    "The TimestampTz value should be between min and max value (%s <-> %s)",
-		    duckdb::Timestamp::ToString(static_cast<duckdb::timestamp_t>(PGDUCKDB_MIN_TIMESTAMP_VALUE)),
-		    duckdb::Timestamp::ToString(static_cast<duckdb::timestamp_t>(PGDUCKDB_MAX_TIMESTAMP_VALUE)));
-
-	Append<duckdb::timestamp_tz_t>(result, duckdb::timestamp_tz_t(timestamp + PGDUCKDB_DUCK_TIMESTAMP_OFFSET), offset);
+static duckdb::timestamp_tz_t
+DatumGetDuckTimestampTz(Datum value) {
+	return duckdb::timestamp_tz_t(ConvertTimestamp(static_cast<int64_t>(DatumGetTimestampTz(value)), "TimestampTz"));
 }
 
 template <class T, class OP = DecimalConversionInteger>
@@ -1935,12 +1917,11 @@ ConvertPostgresParameterToDuckValue(Datum value, Oid postgres_type) {
 		return duckdb::Value(TextDatumGetCString(value));
 	}
 	case DATEOID:
-		return duckdb::Value::DATE(duckdb::date_t(DatumGetDateADT(value) + PGDUCKDB_DUCK_DATE_OFFSET));
+		return duckdb::Value::DATE(DatumGetDuckDate(value));
 	case TIMESTAMPOID:
-		return duckdb::Value::TIMESTAMP(duckdb::timestamp_t(DatumGetTimestamp(value) + PGDUCKDB_DUCK_TIMESTAMP_OFFSET));
+		return duckdb::Value::TIMESTAMP(DatumGetDuckTimestamp(value));
 	case TIMESTAMPTZOID:
-		return duckdb::Value::TIMESTAMPTZ(
-		    duckdb::timestamp_tz_t(DatumGetTimestampTz(value) + PGDUCKDB_DUCK_TIMESTAMP_OFFSET));
+		return duckdb::Value::TIMESTAMPTZ(DatumGetDuckTimestampTz(value));
 	case INTERVALOID:
 		return duckdb::Value::INTERVAL(DatumGetInterval(value));
 	case BITOID:
@@ -1997,17 +1978,17 @@ ConvertPostgresToDuckValue(Oid attr_type, Datum value, duckdb::Vector &result, i
 		break;
 	}
 	case duckdb::LogicalTypeId::DATE:
-		AppendDate(result, value, offset);
+		Append<duckdb::date_t>(result, DatumGetDuckDate(value), offset);
 		break;
 
 	case duckdb::LogicalTypeId::TIMESTAMP_SEC:
 	case duckdb::LogicalTypeId::TIMESTAMP_MS:
 	case duckdb::LogicalTypeId::TIMESTAMP_NS:
 	case duckdb::LogicalTypeId::TIMESTAMP:
-		AppendTimestamp(result, value, offset);
+		Append<duckdb::timestamp_t>(result, DatumGetDuckTimestamp(value), offset);
 		break;
 	case duckdb::LogicalTypeId::TIMESTAMP_TZ:
-		AppendTimestampTz(result, value, offset); // Timestamp and Timestamptz are basically same in PG
+		Append<duckdb::timestamp_tz_t>(result, DatumGetDuckTimestampTz(value), offset);
 		break;
 	case duckdb::LogicalTypeId::INTERVAL:
 		Append<duckdb::interval_t>(result, DatumGetInterval(value), offset);
