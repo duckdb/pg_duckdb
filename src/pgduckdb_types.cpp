@@ -1891,6 +1891,78 @@ ConvertNumericParameter(Datum value) {
 }
 
 /*
+ * Returns the DuckDB type of the values that ConvertPostgresParameterToDuckValue
+ * creates for parameters of the given Postgres type. It's INVALID if the type
+ * isn't supported, or if the DuckDB type depends on the value: a NUMERIC
+ * parameter is a DECIMAL with the precision and scale of its value, so a cast to
+ * any fixed DECIMAL could round it.
+ */
+duckdb::LogicalType
+GetPostgresParameterDuckType(Oid postgres_type) {
+	switch (postgres_type) {
+	case BOOLOID:
+		return duckdb::LogicalType::BOOLEAN;
+	case INT2OID:
+		return duckdb::LogicalType::SMALLINT;
+	case INT4OID:
+		return duckdb::LogicalType::INTEGER;
+	case INT8OID:
+		return duckdb::LogicalType::BIGINT;
+	case BPCHAROID:
+	case TEXTOID:
+	case VARCHAROID:
+		return duckdb::LogicalType::VARCHAR;
+	case JSONOID:
+		return duckdb::LogicalType::JSON();
+	case DATEOID:
+		return duckdb::LogicalType::DATE;
+	case TIMESTAMPOID:
+		return duckdb::LogicalType::TIMESTAMP;
+	case TIMESTAMPTZOID:
+		return duckdb::LogicalType::TIMESTAMP_TZ;
+	case INTERVALOID:
+		return duckdb::LogicalType::INTERVAL;
+	case BITOID:
+	case VARBITOID:
+		return duckdb::LogicalType::BIT;
+	case TIMEOID:
+		return duckdb::LogicalType::TIME;
+	case TIMETZOID:
+		return duckdb::LogicalType::TIME_TZ;
+	case FLOAT4OID:
+		return duckdb::LogicalType::FLOAT;
+	case FLOAT8OID:
+		return duckdb::LogicalType::DOUBLE;
+	case UUIDOID:
+		return duckdb::LogicalType::UUID;
+	default: {
+		Oid element_type = get_element_type(postgres_type);
+		if (!OidIsValid(element_type)) {
+			return duckdb::LogicalType::INVALID;
+		}
+		auto duckdb_element_type = GetPostgresParameterDuckType(element_type);
+		if (duckdb_element_type.id() == duckdb::LogicalTypeId::INVALID) {
+			return duckdb::LogicalType::INVALID;
+		}
+		return duckdb::LogicalType::LIST(duckdb_element_type);
+	}
+	}
+}
+
+/*
+ * Convert an array parameter to a DuckDB list. Throws an error if the array has
+ * more than one dimension: the type of a Postgres array doesn't tell how many it
+ * has, so the query was planned for a list that isn't nested.
+ */
+static duckdb::Value
+ConvertArrayParameter(Datum value, const duckdb::LogicalType &list_type) {
+	ArrayType *array = DatumGetArrayTypeP(value);
+	duckdb::Vector result(list_type, 1);
+	ConvertPostgresToDuckValue(ARR_ELEMTYPE(array), PointerGetDatum(array), result, 0);
+	return result.GetValue(0);
+}
+
+/*
  * Convert a Postgres Datum to a DuckDB Value. This is meant to be used to
  * covert query parameters in a prepared statement to its DuckDB equivalent.
  * Passing it a Datum that is stored on disk results in undefined behavior,
@@ -1940,6 +2012,9 @@ ConvertPostgresParameterToDuckValue(Datum value, Oid postgres_type) {
 	case UUIDOID:
 		return duckdb::Value::UUID(DatumGetUUID(value));
 	default:
+		if (auto type = GetPostgresParameterDuckType(postgres_type); type.id() == duckdb::LogicalTypeId::LIST) {
+			return ConvertArrayParameter(value, type);
+		}
 		elog(ERROR, "Could not convert Postgres parameter of type: %d to DuckDB type", postgres_type);
 	}
 }

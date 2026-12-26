@@ -225,6 +225,33 @@ pgduckdb_apply_length_coercion(StringInfo buf, int cast_start, FuncExpr *expr, i
 	pfree(cast);
 }
 
+/*
+ * Writes a reference to a query parameter.
+ *
+ * DuckDB only knows the type of a parameter if it can derive it from the
+ * expression around it, like in "id = $1". It can't for e.g. "SELECT $1" or
+ * "id = ANY (ARRAY[$1, $2])", and then it doesn't know the result types of the
+ * whole query until it's executed, but we need those to create the plan.
+ * Postgres always knows the type, so we tell DuckDB with a cast. The value that
+ * is passed for the parameter has that same type (see
+ * ConvertPostgresParameterToDuckValue), so the cast never changes it.
+ *
+ * There's no cast for types that we can't pass to DuckDB, or whose exact DuckDB
+ * type depends on the value.
+ */
+void
+pgduckdb_append_parameter(StringInfo buf, const Param *param) {
+	if (param->paramkind == PARAM_EXTERN) {
+		auto type = pgduckdb::GetPostgresParameterDuckType(param->paramtype);
+		if (type.id() != duckdb::LogicalTypeId::INVALID) {
+			appendStringInfo(buf, "CAST($%d AS %s)", param->paramid, type.ToString().c_str());
+			return;
+		}
+	}
+
+	appendStringInfo(buf, "$%d", param->paramid);
+}
+
 static bool
 pgduckdb_is_duckdb_subscript_type(Oid type_oid) {
 	if (pgduckdb_is_unresolved_type(type_oid)) {
