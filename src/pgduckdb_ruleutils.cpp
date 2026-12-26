@@ -252,6 +252,39 @@ pgduckdb_append_parameter(StringInfo buf, const Param *param) {
 	appendStringInfo(buf, "$%d", param->paramid);
 }
 
+/*
+ * Casts the call of a function or window function that was just written to buf
+ * to its Postgres result type, if that is integer or smallint.
+ *
+ * Many functions with such a result return a BIGINT or even an UBIGINT in
+ * DuckDB, e.g. length(), strpos() and cardinality(). Postgres removes a cast to
+ * the type that an expression already has while parsing, so the user can't fix
+ * that with length(x)::integer. Without a cast here DuckDB does not find
+ * functions and operators that only take an INTEGER, like in
+ * "lpad(x, length(y), z)" and "date + length(x)", and "cardinality(x) - 5"
+ * fails if its result is negative.
+ *
+ * Set-returning functions get no cast: they are written to the FROM clause too,
+ * where a cast is a syntax error.
+ */
+void
+pgduckdb_append_result_cast(StringInfo buf, const Node *expr) {
+	if (IsA(expr, FuncExpr) && ((const FuncExpr *)expr)->funcretset) {
+		return;
+	}
+
+	switch (exprType(expr)) {
+	case INT2OID:
+		appendStringInfoString(buf, "::smallint");
+		break;
+	case INT4OID:
+		appendStringInfoString(buf, "::integer");
+		break;
+	default:
+		break;
+	}
+}
+
 static bool
 pgduckdb_is_duckdb_subscript_type(Oid type_oid) {
 	if (pgduckdb_is_unresolved_type(type_oid)) {
@@ -1597,6 +1630,7 @@ struct PGDuckDBGetOperExprContext {
 	const char *escape_pattern;
 	bool is_likeish_op;
 	bool is_negated;
+	bool is_date_difference;
 };
 
 static bool
@@ -1635,6 +1669,9 @@ pg_duckdb_get_oper_expr_make_ctx(const char *op_name, Node **arg1, Node **arg2) 
 		 * floating point division, its integer division operator is //.
 		 */
 		ctx->duckdb_op_name = "//";
+	} else if (AreStringEqual(op_name, "-") && exprType(*arg1) == DATEOID && exprType(*arg2) == DATEOID) {
+		/* An integer in Postgres, but a BIGINT in DuckDB, see pgduckdb_append_result_cast */
+		ctx->is_date_difference = true;
 	}
 
 	if (ctx->is_likeish_op && IsA(*arg2, FuncExpr)) {
@@ -1659,6 +1696,8 @@ pg_duckdb_get_oper_expr_prefix(StringInfo buf, void *vctx) {
 	auto ctx = static_cast<PGDuckDBGetOperExprContext *>(vctx);
 	if (ctx->is_likeish_op && ctx->is_negated) {
 		appendStringInfo(buf, "NOT (");
+	} else if (ctx->is_date_difference) {
+		appendStringInfoChar(buf, '(');
 	}
 }
 
@@ -1678,6 +1717,8 @@ pg_duckdb_get_oper_expr_suffix(StringInfo buf, void *vctx) {
 		if (ctx->is_negated) {
 			appendStringInfo(buf, ")");
 		}
+	} else if (ctx->is_date_difference) {
+		appendStringInfoString(buf, ")::integer");
 	}
 }
 }

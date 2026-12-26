@@ -422,7 +422,7 @@ SELECT r['len'], length(r['s']::text) AS length FROM duckdb.query($$ SELECT leng
 SELECT pg_typeof(length(s)), pg_typeof(sum(id)) FROM result_types GROUP BY s ORDER BY s LIMIT 1;
  pg_typeof | pg_typeof 
 -----------+-----------
- bigint    | hugeint
+ integer   | hugeint
 (1 row)
 
 -- A DuckDB table gets the types that DuckDB derived
@@ -431,7 +431,7 @@ SELECT length(s) AS length, vc, c5, j FROM result_types;
 SELECT r['column_name'], r['column_type'] FROM duckdb.query($$ DESCRIBE pg_temp.result_types_duckdb_table $$) r;
  column_name | column_type 
 -------------+-------------
- length      | BIGINT
+ length      | INTEGER
  vc          | VARCHAR
  c5          | VARCHAR
  j           | JSON
@@ -441,7 +441,7 @@ SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute
 WHERE attrelid = 'result_types_duckdb_table'::regclass AND attnum > 0 ORDER BY attnum;
  attname | format_type 
 ---------+-------------
- length  | bigint
+ length  | integer
  vc      | text
  c5      | text
  j       | json
