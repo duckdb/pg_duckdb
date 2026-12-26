@@ -206,6 +206,23 @@ SELECT [[0::UBIGINT, 1::UBIGINT],
         [18446744073709551615::UBIGINT, NULL::UBIGINT]]::UBIGINT[2][2] AS ubigints
 $$);
 
+-- Long lists of any type, also when they are nested or aggregated from a
+-- Postgres table. The memory for the elements was once allocated for the square
+-- of their number, which failed for these sizes.
+CREATE TABLE long_list_source AS SELECT g AS a FROM generate_series(1, 12000) g;
+CREATE TEMP TABLE long_lists AS SELECT array_agg(a ORDER BY a) AS ints, array_agg(a::text ORDER BY a) AS texts FROM long_list_source;
+CREATE TEMP TABLE long_nested_list AS
+SELECT * FROM duckdb.query($$ SELECT list(range(i * 120, (i + 1) * 120)::INTEGER[] ORDER BY i) AS nested FROM range(120) t(i) $$);
+SET duckdb.force_execution = false;
+SELECT pg_typeof(ints), cardinality(ints), ints[1] AS first, ints[12000] AS last, ints = (SELECT array_agg(a ORDER BY a) FROM long_list_source) AS equal
+FROM long_lists;
+SELECT pg_typeof(texts), cardinality(texts), texts[1] AS first, texts[12000] AS last FROM long_lists;
+SELECT pg_typeof(nested), array_dims(nested), nested[1][1] AS first, nested[2][1] AS second_row, nested[120][120] AS last FROM long_nested_list;
+SET duckdb.force_execution = true;
+DROP TABLE long_nested_list;
+DROP TABLE long_lists;
+DROP TABLE long_list_source;
+
 -- UUID (single dimension)
 CREATE TABLE uuid_array_1d(a UUID[]);
 INSERT INTO uuid_array_1d SELECT CAST(a as UUID[]) FROM (VALUES
