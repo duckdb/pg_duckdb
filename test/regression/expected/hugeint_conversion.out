@@ -50,3 +50,28 @@ select * from duckdb.query($$ select '-9223372036854775808'::bigint as result $$
  -9223372036854775808
 (1 row)
 
+-- the same value in an array, and stored in a Postgres table
+select * from duckdb.query($$ select ['-170141183460469231731687303715884105728'::hugeint, NULL, -1, 170141183460469231731687303715884105727] as result $$);
+                                           result                                           
+--------------------------------------------------------------------------------------------
+ {-170141183460469231731687303715884105728,NULL,-1,170141183460469231731687303715884105727}
+(1 row)
+
+create temp table hugeint_min as
+select * from duckdb.query($$ select '-170141183460469231731687303715884105728'::hugeint as a $$);
+set duckdb.force_execution = false;
+select a from hugeint_min;
+                    a                     
+------------------------------------------
+ -170141183460469231731687303715884105728
+(1 row)
+
+reset duckdb.force_execution;
+drop table hugeint_min;
+-- the maximum values of the unsigned types that are converted to numeric
+select * from duckdb.query($$ select '340282366920938463463374607431768211455'::uhugeint as uhugeint, 18446744073709551615::ubigint as ubigint $$);
+                uhugeint                 |       ubigint        
+-----------------------------------------+----------------------
+ 340282366920938463463374607431768211455 | 18446744073709551615
+(1 row)
+
