@@ -2,6 +2,8 @@
 
 #include "duckdb.hpp"
 
+#include <optional>
+
 #include "pgduckdb/pg/declarations.hpp"
 #include "pgduckdb/utility/allocator.hpp"
 
@@ -25,8 +27,8 @@ struct PostgresScanGlobalState : public duckdb::GlobalTableFunctionState {
 	void UnregisterLocalState();
 
 private:
-	int ExtractQueryFilters(duckdb::TableFilter *filter, const char *column_name, duckdb::string &filters,
-	                        bool is_optional_filter_parent);
+	std::optional<duckdb::string> ExtractQueryFilters(const duckdb::Expression &expr, const char *column_name,
+	                                                  bool is_byte_ordered_column, bool is_inside_optional_filter);
 	PostgresScanGlobalState(const PostgresScanGlobalState &) = delete;
 	PostgresScanGlobalState &operator=(const PostgresScanGlobalState &) = delete;
 
@@ -45,14 +47,19 @@ public:
 };
 
 // Local State
-#define LOCAL_STATE_SLOT_BATCH_SIZE 32
 struct PostgresScanLocalState : public duckdb::LocalTableFunctionState {
 	PostgresScanLocalState(PostgresScanGlobalState *global_state);
 	~PostgresScanLocalState() override;
 
 	PostgresScanGlobalState *global_state;
-	TupleTableSlot *slots[LOCAL_STATE_SLOT_BATCH_SIZE];
-	std::vector<uint8_t> minimal_tuple_buffer[LOCAL_STATE_SLOT_BATCH_SIZE];
+	// The batches that the main thread fetched from the Postgres parallel workers (see WorkerBatchHeader), stored
+	// one after the other at MAXALIGNed offsets, and the next one to read
+	ByteBuffer worker_batches;
+	std::vector<size_t> worker_batch_offsets;
+	size_t next_worker_batch;
+	// Whether the Postgres parallel workers have no more rows. The scan is exhausted only once the batches that were
+	// already fetched are read too.
+	bool workers_exhausted;
 
 	size_t output_vector_size;
 	bool exhausted_scan;

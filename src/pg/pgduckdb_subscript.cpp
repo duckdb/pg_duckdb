@@ -3,13 +3,16 @@
 
 extern "C" {
 #include "postgres.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_type.h"
 #include "executor/execExpr.h"
+#include "miscadmin.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_node.h"
 #include "parser/parse_expr.h"
 #include "nodes/subscripting.h"
 #include "nodes/nodeFuncs.h"
+#include "utils/syscache.h"
 #include "pgduckdb/vendor/pg_list.hpp"
 }
 
@@ -91,6 +94,32 @@ AddSubscriptExpressions(SubscriptingRef *sbsref, struct ParseState *pstate, A_In
 }
 
 /*
+ * Returns the OID of duckdb.unresolved_type, which is the result type of all our
+ * subscripting operations.
+ *
+ * We need to populate our cache for that. Normally this cache is populated at
+ * the start of our planner hook, but this is called from the parser.
+ */
+static Oid
+GetSubscriptResultType(const char *type_name) {
+	if (IsBinaryUpgrade) {
+		/*
+		 * The cache is not available during pg_upgrade (see
+		 * IsExtensionRegistered), but it does restore views that use
+		 * subscripts.
+		 */
+		Oid schema_oid = get_namespace_oid("duckdb", false);
+		return GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("unresolved_type"),
+		                       ObjectIdGetDatum(schema_oid));
+	}
+
+	if (!pgduckdb::IsExtensionRegistered()) {
+		elog(ERROR, "BUG: Using %s but the pg_duckdb extension is not installed", type_name);
+	}
+	return pgduckdb::DuckdbUnresolvedTypeOid();
+}
+
+/*
  * DuckdbSubscriptTransform is called by the parser when a subscripting
  * operation is performed on a duckdb type that can be indexed by arbitrary
  * expressions. All this does is parse those expressions and make sure the
@@ -99,14 +128,7 @@ AddSubscriptExpressions(SubscriptingRef *sbsref, struct ParseState *pstate, A_In
 static void
 DuckdbSubscriptTransform(SubscriptingRef *sbsref, List *indirection, struct ParseState *pstate, bool is_slice,
                          bool is_assignment, const char *type_name) {
-	/*
-	 * We need to populate our cache for some of the code below. Normally this
-	 * cache is populated at the start of our planner hook, but this function
-	 * is being called from the parser.
-	 */
-	if (!pgduckdb::IsExtensionRegistered()) {
-		elog(ERROR, "BUG: Using %s but the pg_duckdb extension is not installed", type_name);
-	}
+	Oid result_type = GetSubscriptResultType(type_name);
 
 	if (is_assignment) {
 		elog(ERROR, "Assignment to %s is not supported", type_name);
@@ -122,7 +144,7 @@ DuckdbSubscriptTransform(SubscriptingRef *sbsref, List *indirection, struct Pars
 	}
 
 	// Set the result type of the subscripting operation
-	sbsref->refrestype = pgduckdb::DuckdbUnresolvedTypeOid();
+	sbsref->refrestype = result_type;
 	sbsref->reftypmod = -1;
 }
 
@@ -139,14 +161,7 @@ DuckdbSubscriptTransform(SubscriptingRef *sbsref, List *indirection, struct Pars
 static void
 DuckdbTextSubscriptTransform(SubscriptingRef *sbsref, List *indirection, struct ParseState *pstate, bool is_slice,
                              bool is_assignment, const char *type_name) {
-	/*
-	 * We need to populate our cache for some of the code below. Normally this
-	 * cache is populated at the start of our planner hook, but this function
-	 * is being called from the parser.
-	 */
-	if (!pgduckdb::IsExtensionRegistered()) {
-		elog(ERROR, "BUG: Using %s but the pg_duckdb extension is not installed", type_name);
-	}
+	Oid result_type = GetSubscriptResultType(type_name);
 
 	if (is_assignment) {
 		elog(ERROR, "Assignment to %s is not supported", type_name);
@@ -177,7 +192,7 @@ DuckdbTextSubscriptTransform(SubscriptingRef *sbsref, List *indirection, struct 
 	}
 
 	// Set the result type of the subscripting operation
-	sbsref->refrestype = pgduckdb::DuckdbUnresolvedTypeOid();
+	sbsref->refrestype = result_type;
 	sbsref->reftypmod = -1;
 }
 
@@ -309,6 +324,26 @@ static SubscriptRoutines duckdb_map_subscript_routines = {
     .store_leakproof = true,
 };
 
+static void
+DuckdbVariantSubscriptTransform(SubscriptingRef *sbsref, List *indirection, struct ParseState *pstate, bool is_slice,
+                                bool is_assignment) {
+	DuckdbSubscriptTransform(sbsref, indirection, pstate, is_slice, is_assignment, "duckdb.variant");
+}
+
+static void
+DuckdbVariantSubscriptExecSetup(const SubscriptingRef *sbsref, SubscriptingRefState *sbsrefstate,
+                                SubscriptExecSteps *methods) {
+	DuckdbSubscriptExecSetup(sbsref, sbsrefstate, methods, "duckdb.variant");
+}
+
+static SubscriptRoutines duckdb_variant_subscript_routines = {
+    .transform = DuckdbVariantSubscriptTransform,
+    .exec_setup = DuckdbVariantSubscriptExecSetup,
+    .fetch_strict = false,
+    .fetch_leakproof = true,
+    .store_leakproof = true,
+};
+
 } // namespace pg
 
 } // namespace pgduckdb
@@ -329,5 +364,9 @@ DECLARE_PG_FUNCTION(duckdb_struct_subscript) {
 
 DECLARE_PG_FUNCTION(duckdb_map_subscript) {
 	PG_RETURN_POINTER(&pgduckdb::pg::duckdb_map_subscript_routines);
+}
+
+DECLARE_PG_FUNCTION(duckdb_variant_subscript) {
+	PG_RETURN_POINTER(&pgduckdb::pg::duckdb_variant_subscript_routines);
 }
 }

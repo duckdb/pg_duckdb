@@ -390,11 +390,11 @@ INSERT INTO regclass_array_1d VALUES
     ('{pg_type, NULL, pg_index}'),
     ('{}');
 SELECT * FROM regclass_array_1d;
-        a         
-------------------
- {1259,1249}
+            a            
+-------------------------
+ {pg_class,pg_attribute}
  
- {1247,NULL,2610}
+ {pg_type,NULL,pg_index}
  {}
 (4 rows)
 
@@ -645,16 +645,29 @@ INSERT INTO regclass_array_2d VALUES
     ('{}'),
     ('{{"pg_database","pg_tablespace"},{NULL,"pg_auth_members"}}');
 SELECT * FROM regclass_array_2d;
-                  a                  
--------------------------------------
- {{1259,1249},{1247,2610}}
- {{1255,2617,2600},{2601,2602,2603}}
+                               a                                
+----------------------------------------------------------------
+ {{pg_class,pg_attribute},{pg_type,pg_index}}
+ {{pg_proc,pg_operator,pg_aggregate},{pg_am,pg_amop,pg_amproc}}
  
  {}
- {{1262,1213},{NULL,1261}}
+ {{pg_database,pg_tablespace},{NULL,pg_auth_members}}
 (5 rows)
 
 -- Complex DuckDB array types testing
+-- Nested fixed-length ARRAY (issue #602): a fixed-length array whose child is
+-- itself a fixed-length array must round-trip as a multi-dimensional Postgres
+-- array, exercising the ARRAY recursion in AppendValueAtDimension.
+SELECT * FROM duckdb.query($$
+SELECT
+    CAST([[1, 2, 3], [4, 5, 6]] AS INT[3][2]) as fixed_nested_int,
+    CAST([['a', 'b'], ['c', 'd']] AS VARCHAR[2][2]) as fixed_nested_varchar
+$$);
+ fixed_nested_int  | fixed_nested_varchar 
+-------------------+----------------------
+ {{1,2,3},{4,5,6}} | {{a,b},{c,d}}
+(1 row)
+
 -- STRUCT arrays
 SELECT * FROM duckdb.query($$
 SELECT
@@ -763,3 +776,104 @@ DROP TABLE float8_array_2d;
 DROP TABLE numeric_array_2d;
 DROP TABLE uuid_array_2d;
 DROP TABLE regclass_array_2d;
+-- Filters on an array column are evaluated by DuckDB. The other filters are
+-- still pushed down to the Postgres scan.
+CREATE TABLE array_filter(id INT, a INT[], t TEXT[], n INT[][]);
+INSERT INTO array_filter VALUES
+    (1, '{1,2}', '{a,"b''c"}', '{{1,2},{3,4}}'),
+    (2, '{3}', '{}', '{{5,6}}'),
+    (3, '{1,NULL}', '{x}', NULL),
+    (4, NULL, NULL, NULL);
+SET duckdb.log_pg_explain = true;
+SELECT id FROM array_filter WHERE a = ARRAY[1,2] AND id < 10;
+NOTICE:  (PGDuckDB/PostgresTableReader)
+
+QUERY: SELECT a, id FROM public.array_filter WHERE (id < 10)
+RUNNING: ON 1 PARALLEL WORKER(S).
+EXECUTING: 
+Parallel Seq Scan on array_filter
+  Filter: (id < 10)
+
+ id 
+----
+  1
+(1 row)
+
+RESET duckdb.log_pg_explain;
+SELECT id FROM array_filter WHERE a <> ARRAY[1,2] ORDER BY id;
+ id 
+----
+  2
+  3
+(2 rows)
+
+SELECT id FROM array_filter WHERE a > ARRAY[1,2] ORDER BY id;
+ id 
+----
+  2
+  3
+(2 rows)
+
+SELECT id FROM array_filter WHERE a IS DISTINCT FROM ARRAY[1,2] ORDER BY id;
+ id 
+----
+  2
+  3
+  4
+(3 rows)
+
+SELECT id FROM array_filter WHERE a IN (ARRAY[1,2], ARRAY[3]) ORDER BY id;
+ id 
+----
+  1
+  2
+(2 rows)
+
+SELECT id FROM array_filter WHERE a = ARRAY[1,2] OR a = ARRAY[3] ORDER BY id;
+ id 
+----
+  1
+  2
+(2 rows)
+
+SELECT id FROM array_filter WHERE NOT (a = ARRAY[1,2]) ORDER BY id;
+ id 
+----
+  2
+  3
+(2 rows)
+
+SELECT id FROM array_filter WHERE a BETWEEN ARRAY[1,2] AND ARRAY[3,4] ORDER BY id;
+ id 
+----
+  1
+  2
+  3
+(3 rows)
+
+SELECT id FROM array_filter WHERE t = ARRAY['a', 'b''c'];
+ id 
+----
+  1
+(1 row)
+
+SELECT id FROM array_filter WHERE t = ARRAY[]::text[];
+ id 
+----
+  2
+(1 row)
+
+SELECT id FROM array_filter WHERE n = ARRAY[ARRAY[1,2], ARRAY[3,4]];
+ id 
+----
+  1
+(1 row)
+
+SELECT l.id, r.id FROM array_filter l JOIN array_filter r ON l.a = r.a WHERE r.id < 3 ORDER BY 1;
+ id | id 
+----+----
+  1 |  1
+  2 |  2
+(2 rows)
+
+DROP TABLE array_filter;

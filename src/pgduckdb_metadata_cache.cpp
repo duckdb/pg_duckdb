@@ -77,13 +77,17 @@ struct {
 	Oid union_oid;
 	/* The OID of the duckdb.map type */
 	Oid map_oid;
+	/* The OID of the duckdb.variant type */
+	Oid variant_oid;
 	/* The OID of the duckdb._struct type  */
 	Oid struct_array_oid;
 	/* The OID of the duckdb._union type */
 	Oid union_array_oid;
 	/* The OID of the duckdb._map type */
 	Oid map_array_oid;
-	/* The OID of the duckdb.json */
+	/* The OID of the duckdb._variant type */
+	Oid variant_array_oid;
+	/* The OID of the duckdb.any_json type */
 	Oid json_oid;
 	/* The OID of the duckdb Table Access Method */
 	Oid table_am_oid;
@@ -232,6 +236,21 @@ BuildDuckdbOnlyFunctions() {
  */
 bool
 IsExtensionRegistered() {
+	/*
+	 * pg_upgrade restores the schema of the old cluster into a server in binary
+	 * upgrade mode. That creates an empty pg_duckdb extension and then every
+	 * object of it with a separate command, not with the extension script. So
+	 * for a large part of the restore the extension exists, but objects like the
+	 * "duckdb" access method and the duckdb.tables table don't. All we should do
+	 * then is let Postgres recreate the catalog entries: everything that is
+	 * restored was already checked in the old cluster, and nothing should be
+	 * created in DuckDB or MotherDuck again. So act like the extension is not
+	 * installed until the upgrade is done.
+	 */
+	if (IsBinaryUpgrade) {
+		return false;
+	}
+
 	if (cache.valid) {
 		return cache.installed;
 	} else if (cache.initializing) {
@@ -330,14 +349,26 @@ IsExtensionRegistered() {
 		    GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("unresolved_type"), cache.schema_oid);
 		cache.union_oid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("union"), cache.schema_oid);
 		cache.map_oid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("map"), cache.schema_oid);
+		cache.variant_oid =
+		    GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("variant"), cache.schema_oid);
 
 		cache.struct_array_oid =
 		    GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("_struct"), cache.schema_oid);
 		cache.union_array_oid =
 		    GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("_union"), cache.schema_oid);
 		cache.map_array_oid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("_map"), cache.schema_oid);
+		cache.variant_array_oid =
+		    GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("_variant"), cache.schema_oid);
 
-		cache.json_oid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("json"), cache.schema_oid);
+		cache.json_oid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("any_json"), cache.schema_oid);
+		if (cache.json_oid == InvalidOid) {
+			/*
+			 * The type was called duckdb.json before version 1.2.3 of the
+			 * extension. That is still its name when the new library is
+			 * loaded but ALTER EXTENSION pg_duckdb UPDATE did not run yet.
+			 */
+			cache.json_oid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("json"), cache.schema_oid);
+		}
 
 		if (duckdb_postgres_role[0] != '\0') {
 			cache.postgres_role_oid =
@@ -450,6 +481,18 @@ DuckdbMapArrayOid() {
 }
 
 Oid
+DuckdbVariantOid() {
+	Assert(cache.valid);
+	return cache.variant_oid;
+}
+
+Oid
+DuckdbVariantArrayOid() {
+	Assert(cache.valid);
+	return cache.variant_array_oid;
+}
+
+Oid
 DuckdbJsonOid() {
 	Assert(cache.valid);
 	return cache.json_oid;
@@ -488,12 +531,33 @@ IsMotherDuckTable(Relation relation) {
 bool
 IsDuckdbExecutionAllowed() {
 	Assert(cache.valid);
+	if (!cache.installed) {
+		/* The role is only looked up when the extension is installed */
+		return false;
+	}
 	Assert(cache.postgres_role_oid != InvalidOid);
 	return has_privs_of_role(GetUserId(), cache.postgres_role_oid);
 }
 
 void
 RequireDuckdbExecution() {
+	/*
+	 * The C functions of the library can be called in a database that does
+	 * not have the extension, when a function is created for them by hand:
+	 *
+	 * CREATE PROCEDURE recycle_ddb() LANGUAGE c AS 'pg_duckdb', 'pgduckdb_recycle_ddb';
+	 *
+	 * The hooks do nothing then, and DuckDB can't be used either, as it needs
+	 * the catalog objects of the extension. This also refreshes the cache when
+	 * it was invalidated since the hooks of the current statement checked it.
+	 */
+	if (!pgduckdb::IsExtensionRegistered()) {
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+		                errmsg("DuckDB execution is not available because the pg_duckdb extension is not installed "
+		                       "in this database"),
+		                errhint("Run \"CREATE EXTENSION pg_duckdb\" first.")));
+	}
+
 	if (!pgduckdb::IsDuckdbExecutionAllowed()) {
 		elog(ERROR, "DuckDB execution is not allowed because you have not been granted the duckdb.postgres_role");
 	}

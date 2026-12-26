@@ -92,7 +92,7 @@ ListDuckDBCreateSecretQueries() {
 			fs.oid as server_oid
 		FROM pg_foreign_server fs
 		INNER JOIN pg_foreign_data_wrapper fdw ON fdw.oid = fs.srvfdw
-		WHERE fdw.fdwname = 'duckdb' AND fs.srvtype != 'motherduck';
+		WHERE fdw.fdwname = 'duckdb' AND fs.srvtype != 'motherduck' AND fs.srvtype != 'foreign_table';
 	)";
 
 	auto ret = SPI_exec(query, 0);
@@ -206,7 +206,7 @@ GetQueryError(const char *query, List *server_options) {
 	std::vector<std::string> restricted_options_in_server;
 	for (const auto &k : kv_secret->redact_keys) {
 		if (FindOption(server_options, k.c_str()) != NULL) {
-			restricted_options_in_server.push_back(k);
+			restricted_options_in_server.push_back(k.GetIdentifierName());
 		}
 	}
 

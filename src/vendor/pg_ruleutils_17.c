@@ -6780,7 +6780,33 @@ get_insert_query_def(Query *query, deparse_context *context,
 			appendStringInfoString(buf, "OVERRIDING USER VALUE ");
 	}
 
-	if (select_rte)
+	if ((select_rte || values_rte) &&
+		pgduckdb_insert_source_needs_reorder(strippedexprs, select_rte ? select_rte : values_rte))
+	{
+		/*
+		 * The source produces its columns in another order than the column
+		 * list above: select them in the order of the column list.
+		 */
+		appendStringInfoString(buf, "SELECT ");
+		get_rule_list_toplevel(strippedexprs, context, false);
+		appendStringInfoString(buf, " FROM ");
+		get_from_clause_item((Node *) linitial(query->jointree->fromlist),
+							 query, context);
+
+		if (values_rte)
+		{
+			/* DuckDB names the columns of VALUES differently than Postgres */
+			sep = "(";
+			foreach(l, values_rte->eref->colnames)
+			{
+				appendStringInfo(buf, "%s%s", sep,
+								 quote_identifier(strVal(lfirst(l))));
+				sep = ", ";
+			}
+			appendStringInfoChar(buf, ')');
+		}
+	}
+	else if (select_rte)
 	{
 		/* Add the SELECT */
 		get_query_def(select_rte->subquery, buf, context->namespaces, NULL,
@@ -8515,7 +8541,7 @@ get_parameter(Param *param, deparse_context *context)
 	 */
 	Assert(param->paramkind == PARAM_EXTERN);
 
-	appendStringInfo(context->buf, "$%d", param->paramid);
+	pgduckdb_append_parameter(context->buf, param);
 }
 
 /*
@@ -10486,13 +10512,17 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
 		Node	   *arg = linitial(expr->args);
 		Oid			rettype = expr->funcresulttype;
 		int32		coercedTypmod;
+		int			duckdb_cast_start = buf->len;
 
 		/* Get the typmod if this is a length-coercion function */
 		(void) exprIsLengthCoercion((Node *) expr, &coercedTypmod);
 
 		get_coercion_expr(arg, context,
-						  rettype, coercedTypmod,
+						  rettype,
+						  pgduckdb_length_coercion_cast_typmod(expr, coercedTypmod),
 						  (Node *) expr);
+
+		pgduckdb_apply_length_coercion(buf, duckdb_cast_start, expr, coercedTypmod);
 
 		return;
 	}
@@ -11213,10 +11243,11 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
 			break;
 	}
 
-	pfree(extval);
-
 	if (showtype < 0)
+	{
+		pfree(extval);
 		return;
+	}
 
 	/*
 	 * For showtype == 0, append ::typename unless the constant will be
@@ -11250,8 +11281,8 @@ get_const_expr(Const *constval, deparse_context *context, int showtype)
 	}
 	if (needlabel || showtype > 0)
 		appendStringInfo(buf, "::%s",
-						 format_type_with_typemod(constval->consttype,
-												  constval->consttypmod));
+						 pgduckdb_const_type_name(constval, extval));
+	pfree(extval);
 
 	get_const_collation(constval, context);
 }
