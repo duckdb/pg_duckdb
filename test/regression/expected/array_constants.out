@@ -1,0 +1,204 @@
+-- Array constants in queries that DuckDB executes (#1040). Postgres writes them
+-- as '{1,2}', DuckDB only reads lists that are written as [1, 2].
+CREATE TABLE array_constants (id int, t text, n numeric(20, 8), d date, a int[], ta text[]);
+INSERT INTO array_constants VALUES
+    (1, 'a', 1.23456789, '2024-01-01', '{1,2,3}', '{a,b}'),
+    (2, 'NULL', 5, '2024-05-05', '{4,NULL}', '{NULL}'),
+    (3, 'q"x', -7.5, NULL, '{}', NULL);
+SET duckdb.force_execution = true;
+-- Next to columns of a table, and in filters
+SELECT id, '{1,2,3}'::int[] AS ints, ('{7,8,9}'::int[])[2] AS second FROM array_constants ORDER BY id;
+ id |  ints   | second 
+----+---------+--------
+  1 | {1,2,3} |      8
+  2 | {1,2,3} |      8
+  3 | {1,2,3} |      8
+(3 rows)
+
+SELECT id, coalesce(ta, '{x,y}') AS texts FROM array_constants ORDER BY id;
+ id | texts  
+----+--------
+  1 | {a,b}
+  2 | {NULL}
+  3 | {x,y}
+(3 rows)
+
+SELECT id FROM array_constants WHERE a = '{1,2,3}' ORDER BY id;
+ id 
+----
+  1
+(1 row)
+
+SELECT id FROM array_constants WHERE id = ANY ('{1,3}') ORDER BY id;
+ id 
+----
+  1
+  3
+(2 rows)
+
+SELECT id FROM array_constants WHERE id <> ALL ('{1,3}') ORDER BY id;
+ id 
+----
+  2
+(1 row)
+
+SELECT id FROM array_constants WHERE id <> ALL ('{1,NULL}') ORDER BY id;
+ id 
+----
+(0 rows)
+
+SELECT id FROM array_constants WHERE id = ANY ('{}') ORDER BY id;
+ id 
+----
+(0 rows)
+
+SELECT id FROM array_constants WHERE t = ANY ('{a,"NULL"}') ORDER BY id;
+ id 
+----
+  1
+  2
+(2 rows)
+
+SELECT id FROM array_constants WHERE d = ANY ('{2024-01-01,2024-01-02}') ORDER BY id;
+ id 
+----
+  1
+(1 row)
+
+SELECT id FROM array_constants WHERE ta && '{b,c}' ORDER BY id;
+ id 
+----
+  1
+(1 row)
+
+-- Types whose elements need quotes, escapes or a typmod
+SELECT * FROM (SELECT E'{a,"b c","d,e",f\'g,NULL,"NULL","","q\\"x","b\\\\\\\\s","[1]"}'::text[]) s(v);
+                           v                            
+--------------------------------------------------------
+ {a,"b c","d,e",f'g,NULL,"NULL","","q\"x","b\\\\s",[1]}
+(1 row)
+
+SELECT * FROM (SELECT '{abcdef,gh}'::varchar(3)[]) s(v);
+    v     
+----------
+ {abc,gh}
+(1 row)
+
+SELECT * FROM (SELECT '{-1,-2147483648}'::int[], '{1.5,NaN,-Infinity}'::float8[]) s(i, f);
+        i         |          f          
+------------------+---------------------
+ {-1,-2147483648} | {1.5,NaN,-Infinity}
+(1 row)
+
+SELECT * FROM (SELECT '{2024-01-01,infinity}'::date[], '{"2024-01-01 10:00:00.123456"}'::timestamp[]) s(d, ts);
+           d           |                 ts                  
+-----------------------+-------------------------------------
+ {01-01-2024,infinity} | {"Mon Jan 01 10:00:00.123456 2024"}
+(1 row)
+
+SELECT * FROM (SELECT '{"1 day 02:00:00"}'::interval[], '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}'::uuid[]) s(i, u);
+          i          |                   u                    
+---------------------+----------------------------------------
+ {"@ 1 day 2 hours"} | {a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}
+(1 row)
+
+SELECT * FROM (SELECT '{"{\"a\":[1]}"}'::json[]) s(v);
+        v        
+-----------------
+ {"{\"a\":[1]}"}
+(1 row)
+
+SELECT * FROM (SELECT '{{a,NULL},{"c,d",e}}'::text[], '{NULL}'::int[]) s(nested, only_null);
+        nested        | only_null 
+----------------------+-----------
+ {{a,NULL},{"c,d",e}} | {NULL}
+(1 row)
+
+-- NUMERIC without a precision must not be rounded to three decimals
+SELECT * FROM (SELECT '{1.23456789,2,NULL}'::numeric[]) s(v);
+              v               
+------------------------------
+ {1.23456789,2.00000000,NULL}
+(1 row)
+
+SELECT * FROM (SELECT '{-0.0000001,123456789012345678}'::numeric[]) s(v);
+                    v                    
+-----------------------------------------
+ {-0.0000001,123456789012345678.0000000}
+(1 row)
+
+SELECT * FROM (SELECT '{100000000000000000000}'::numeric[]) s(v);
+            v            
+-------------------------
+ {100000000000000000000}
+(1 row)
+
+SELECT * FROM (SELECT '{{1.23456,2},{NULL,-4}}'::numeric[]) s(v);
+                  v                  
+-------------------------------------
+ {{1.23456,2.00000},{NULL,-4.00000}}
+(1 row)
+
+SELECT * FROM (SELECT '{1.555,2}'::numeric(5, 2)[]) s(v);
+      v      
+-------------
+ {1.56,2.00}
+(1 row)
+
+SELECT * FROM (SELECT '{}'::numeric[], '{NULL}'::numeric[]) s(empty, only_null);
+ empty | only_null 
+-------+-----------
+ {}    | {NULL}
+(1 row)
+
+SELECT id FROM array_constants WHERE n = ANY ('{1.23456789,5}') ORDER BY id;
+ id 
+----
+  1
+  2
+(2 rows)
+
+SELECT id FROM array_constants WHERE n > ALL ('{1.2345,-1}') ORDER BY id;
+ id 
+----
+  1
+  2
+(2 rows)
+
+-- More than 38 digits only fit in a DOUBLE, like for a single constant
+SELECT * FROM (SELECT '{12345678901234567890123456789012345678901,1}'::numeric[]) s(v);
+                       v                       
+-----------------------------------------------
+ {12345678901234600000000000000000000000000,1}
+(1 row)
+
+-- DuckDB has no NUMERIC for these
+SELECT * FROM (SELECT '{1.5,NaN}'::numeric[]) s(v);
+ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) Conversion Error: Could not convert string "NaN" to DECIMAL(18,3)
+
+LINE 1: SELECT v FROM (SELECT [1.5, 'NaN'::numeric]::numeric[] AS "numeric") s(v)
+                                         ^^^^^^^^^
+SELECT * FROM (SELECT '{NaN,1.5}'::numeric[]) s(v);
+ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) Conversion Error: Could not convert string "NaN" to DECIMAL(18,3)
+
+LINE 1: SELECT v FROM (SELECT ['NaN'::numeric, 1.5]::numeric[] AS "numeric") s(v)
+                                    ^^^^^^^^^
+-- DuckDB tables
+CREATE TEMP TABLE array_constants_duckdb (id int, a int[] DEFAULT '{1,2}', ta text[]) USING duckdb;
+INSERT INTO array_constants_duckdb VALUES (1, '{3,NULL}', '{"x,y",z}');
+INSERT INTO array_constants_duckdb (id) VALUES (2);
+SELECT * FROM array_constants_duckdb ORDER BY id;
+ id |    a     |    ta     
+----+----------+-----------
+  1 | {3,NULL} | {"x,y",z}
+  2 | {1,2}    | 
+(2 rows)
+
+SELECT id FROM array_constants_duckdb WHERE ta = '{"x,y",z}';
+ id 
+----
+  1
+(1 row)
+
+DROP TABLE array_constants_duckdb;
+DROP TABLE array_constants;

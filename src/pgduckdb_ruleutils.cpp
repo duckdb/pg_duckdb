@@ -537,9 +537,37 @@ pgduckdb_show_type(Const *constval, int original_showtype) {
 }
 
 /*
+ * Raises integer_digits and scale to what the numeric_out text of a NUMERIC
+ * needs. Returns false for NaN and the infinities, which have no digits.
+ */
+static bool
+CountNumericDigits(const char *value, size_t *integer_digits, size_t *scale) {
+	/* numeric_out emits finite values in plain decimal notation: [-]digits[.digits] */
+	const char *digits = value + (*value == '-');
+	size_t value_integer_digits = strspn(digits, "0123456789");
+	if (value_integer_digits == 0) {
+		return false;
+	}
+
+	const char *end = digits + value_integer_digits;
+	size_t value_scale = 0;
+	if (*end == '.') {
+		++end;
+		value_scale = strspn(end, "0123456789");
+		end += value_scale;
+	}
+	if (*end != '\0') {
+		return false;
+	}
+
+	*integer_digits = Max(*integer_digits, value_integer_digits);
+	*scale = Max(*scale, value_scale);
+	return true;
+}
+
+/*
  * Returns the DuckDB type that keeps the value of an unconstrained NUMERIC
- * constant, given its numeric_out text. Returns NULL for NaN and the
- * infinities, for which there is no such type.
+ * constant with the given number of digits.
  *
  * This is the rule DuckDB itself uses for a decimal literal: the width counts
  * all digits, including the leading zero of a value such as 0.0125, and a
@@ -548,25 +576,7 @@ pgduckdb_show_type(Const *constval, int original_showtype) {
  * one that is passed as a bare literal.
  */
 static const char *
-NumericConstTypeName(const char *value) {
-	/* numeric_out emits finite values in plain decimal notation: [-]digits[.digits] */
-	const char *digits = value + (*value == '-');
-	size_t integer_digits = strspn(digits, "0123456789");
-	if (integer_digits == 0) {
-		return NULL;
-	}
-
-	const char *end = digits + integer_digits;
-	size_t scale = 0;
-	if (*end == '.') {
-		++end;
-		scale = strspn(end, "0123456789");
-		end += scale;
-	}
-	if (*end != '\0') {
-		return NULL;
-	}
-
+NumericTypeName(size_t integer_digits, size_t scale) {
 	size_t width = integer_digits + scale;
 	if (width > duckdb::Decimal::MAX_WIDTH_DECIMAL) {
 		return "double";
@@ -586,9 +596,47 @@ NumericConstTypeName(const char *value) {
 const char *
 pgduckdb_const_type_name(Const *constval, const char *extval) {
 	if (constval->consttype == NUMERICOID && constval->consttypmod < 0) {
-		const char *type_name = NumericConstTypeName(extval);
-		if (type_name) {
-			return type_name;
+		size_t integer_digits = 0;
+		size_t scale = 0;
+		if (CountNumericDigits(extval, &integer_digits, &scale)) {
+			return NumericTypeName(integer_digits, scale);
+		}
+	}
+	return format_type_with_typemod(constval->consttype, constval->consttypmod);
+}
+
+/*
+ * Returns the name of the type that an array constant is cast to, without the
+ * extra dimensions that only DuckDB has in its type names.
+ *
+ * Like a single NUMERIC constant (see pgduckdb_const_type_name), a NUMERIC array
+ * without a typmod needs a type that is derived from its values. All elements of
+ * a DuckDB list have the same type, so it has to fit every one of them.
+ */
+static const char *
+ArrayConstTypeName(const Const *constval, Oid element_type, ArrayType *array) {
+	if (element_type == NUMERICOID && constval->consttypmod < 0) {
+		size_t integer_digits = 0;
+		size_t scale = 0;
+		bool has_digits = false;
+
+		ArrayIterator iterator = array_create_iterator(array, 0, NULL);
+		Datum value;
+		bool is_null;
+		while (array_iterate(iterator, &value, &is_null)) {
+			if (is_null) {
+				continue;
+			}
+			has_digits = CountNumericDigits(OidOutputFunctionCall(F_NUMERIC_OUT, value), &integer_digits, &scale);
+			if (!has_digits) {
+				/* DuckDB has no such DECIMAL, so there's no type that would work */
+				break;
+			}
+		}
+		array_free_iterator(iterator);
+
+		if (has_digits) {
+			return psprintf("%s[]", NumericTypeName(integer_digits, scale));
 		}
 	}
 	return format_type_with_typemod(constval->consttype, constval->consttypmod);
@@ -658,7 +706,7 @@ pgduckdb_append_array_const(Const *constval, StringInfo buf, int showtype) {
 
 	appendStringInfoChar(buf, ']');
 	if (showtype >= 0) {
-		appendStringInfo(buf, "::%s", format_type_with_typemod(constval->consttype, constval->consttypmod));
+		appendStringInfo(buf, "::%s", ArrayConstTypeName(constval, element_type, array));
 		/* PostgreSQL uses one array type OID for every array dimensionality, but
 		 * DuckDB requires one [] suffix for each nested list dimension. */
 		for (int dimension = 1; dimension < ndim; dimension++) {

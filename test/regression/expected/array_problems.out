@@ -43,9 +43,9 @@ FROM (SELECT '{1,2,3}'::bigint[] AS value) s;
 
 SELECT 'numeric[]' AS type, value::text
 FROM (SELECT '{10.50,20.25}'::numeric[] AS value) s;
-   type    |      value       
------------+------------------
- numeric[] | [10.500, 20.250]
+   type    |     value      
+-----------+----------------
+ numeric[] | [10.50, 20.25]
 (1 row)
 
 SELECT 'date[]' AS type, value::text
