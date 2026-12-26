@@ -66,6 +66,22 @@ target "pg_duckdb_17" {
   }
 }
 
+target "pg_duckdb_18" {
+  inherits = ["pg_duckdb"]
+
+  args = {
+    POSTGRES_VERSION = "18"
+  }
+}
+
+target "pg_duckdb_19" {
+  inherits = ["pg_duckdb"]
+
+  args = {
+    POSTGRES_VERSION = "19"
+  }
+}
+
 target "default" {
-  inherits = ["pg_duckdb_16"]
+  inherits = ["pg_duckdb_18"]
 }

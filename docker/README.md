@@ -4,9 +4,11 @@
 
 Any tagged release are built and pushed with the tag `$POSTGRES_VERSION-$TAG`, for example:
 
-* `15-v0.1.0`
-* `16-v0.1.0`
-* `17-v0.1.0`
+* `15-v1.2.3`
+* `16-v1.2.3`
+* `17-v1.2.3`
+* `18-v1.2.3`
+* `19-v1.2.3`
 
 ### Nightly builds
 
@@ -15,13 +17,15 @@ Nightly builds of the `main` branch are available for their respective Postgres 
 * `15-main`
 * `16-main`
 * `17-main`
+* `18-main`
+* `19-main`
 
 A corresponding tag with the git sha of the build is also pushed.
 
 If you use a nightly image tag, you will need to pull to receive updates, for example:
 
 ```
-docker pull pgduckdb/pgduckdb:16-main
+docker pull pgduckdb/pgduckdb:18-main
 ```
 
 ## Usage instructions
@@ -29,13 +33,13 @@ docker pull pgduckdb/pgduckdb:16-main
 Use of this image is [the same as the Postgres image](https://hub.docker.com/_/postgres/). For example, you can run the image directly:
 
 ```shell
-docker run -d -e POSTGRES_PASSWORD=duckdb pgduckdb/pgduckdb:16-main
+docker run -d -e POSTGRES_PASSWORD=duckdb pgduckdb/pgduckdb:18-main
 ```
 
 And with MotherDuck, it is as simple as:
 ```shell
 $ export MOTHERDUCK_TOKEN=<your personal MD token>
-$ docker run -d -e POSTGRES_PASSWORD=duckdb -e MOTHERDUCK_TOKEN pgduckdb/pgduckdb:16-main
+$ docker run -d -e POSTGRES_PASSWORD=duckdb -e MOTHERDUCK_TOKEN pgduckdb/pgduckdb:18-main
 ```
 
 You can also use docker compose from duckdb/pg_duckdb:

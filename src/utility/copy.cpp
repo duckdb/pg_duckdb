@@ -4,6 +4,7 @@
 
 #include "pgduckdb/pgduckdb_guc.hpp"
 #include "pgduckdb/pgduckdb_metadata_cache.hpp"
+#include "pgduckdb/pgduckdb_foreign_tables.hpp"
 #include "pgduckdb/pgduckdb_hooks.hpp"
 
 extern "C" {
@@ -28,10 +29,6 @@ extern "C" {
 #include "pgduckdb/vendor/pg_list.hpp"
 #include "pgduckdb/pgduckdb_ruleutils.h"
 }
-
-static constexpr char s3_filename_prefix[] = "s3://";
-static constexpr char gcs_filename_prefix[] = "gs://";
-static constexpr char r2_filename_prefix[] = "r2://";
 
 /*
  * Returns the relation of the copy_stmt as a fully qualified DuckDB table reference. This is done
@@ -59,16 +56,6 @@ AppendCreateRelationCopyString(StringInfo info, ParseState *pstate, CopyStmt *co
 #endif
 
 	table_close(rel, AccessShareLock);
-
-	/*
-	 * RLS for relation. We should probably bail out at this point.
-	 */
-	if (check_enable_rls(relid, InvalidOid, false) == RLS_ENABLED) {
-		ereport(ERROR,
-		        (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-		         errmsg("(PGDuckDB/CreateRelationCopyString) RLS enabled on \"%s\", cannot use DuckDB based COPY",
-		                RelationGetRelationName(rel))));
-	}
 
 	appendStringInfoString(info, pgduckdb_relation_name(relid));
 	if (!copy_stmt->attlist) {
@@ -99,12 +86,16 @@ AppendCreateRelationCopyString(StringInfo info, ParseState *pstate, CopyStmt *co
  * Checks if postgres permissions permit us to execute this query as the
  * current user.
  */
-void
+static void
 CheckQueryPermissions(Query *query, const char *query_string) {
 	Query *copied_query = (Query *)copyObjectImpl(query);
 
 	/* First we let postgres plan the query */
+#if PG_VERSION_NUM >= 190000
+	PlannedStmt *postgres_plan = pg_plan_query(copied_query, query_string, CURSOR_OPT_PARALLEL_OK, NULL, NULL);
+#else
 	PlannedStmt *postgres_plan = pg_plan_query(copied_query, query_string, CURSOR_OPT_PARALLEL_OK, NULL);
+#endif
 
 	if (postgres_plan == nullptr) {
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -239,14 +230,51 @@ StringOneOfInternal(const char *str, const char *compare_to[], int length_of_com
 	return false;
 }
 
+static bool
+MatchesURIScheme(const char *str) {
+	if (str == NULL) {
+		return false;
+	}
+
+	const char *p = str;
+
+	// First character must be a letter
+	if (!isalpha(*p))
+		return false;
+	p++;
+
+	// Continue with alphanumeric
+	while (*p && (isalnum(*p)))
+		p++;
+
+	// Must be followed by ://
+	return (strncmp(p, "://", 3) == 0);
+}
+
 #define StringOneOf(str, compare_to) StringOneOfInternal(str, compare_to, lengthof(compare_to))
+
+/*
+ * Opens the relation of the COPY, or returns nullptr if it does not exist and
+ * missing_ok is set. Other extensions can handle a COPY of names that are not
+ * relations, e.g. Citus uses COPY "1_1" FROM STDIN WITH (format result) for
+ * its intermediate results, so we must not error out for those. If no one
+ * handles it, Postgres reports the missing relation itself.
+ */
+static Relation
+OpenCopyRelation(CopyStmt *stmt, bool missing_ok) {
+	Oid relid = RangeVarGetRelid(stmt->relation, AccessShareLock, missing_ok);
+	return OidIsValid(relid) ? table_open(relid, NoLock) : nullptr;
+}
 
 static bool
 IsAllowedStatement(CopyStmt *stmt, bool throw_error = false) {
 	int elevel = throw_error ? ERROR : DEBUG4;
 
 	if (stmt->relation) {
-		Relation rel = table_openrv(stmt->relation, AccessShareLock);
+		Relation rel = OpenCopyRelation(stmt, !throw_error);
+		if (!rel) {
+			return false;
+		}
 		bool is_duckdb_table = pgduckdb::IsDuckdbTable(rel);
 		bool is_catalog_table = pgduckdb::IsCatalogTable(rel);
 		table_close(rel, NoLock);
@@ -263,6 +291,11 @@ IsAllowedStatement(CopyStmt *stmt, bool throw_error = false) {
 
 	if (stmt->filename == NULL) {
 		elog(elevel, "COPY ... TO STDOUT/FROM STDIN is not supported by DuckDB");
+		return false;
+	}
+
+	if (!stmt->is_from && !is_absolute_path(stmt->filename) && !MatchesURIScheme(stmt->filename)) {
+		ereport(elevel, (errcode(ERRCODE_INVALID_NAME), errmsg("relative path not allowed for COPY to file")));
 		return false;
 	}
 
@@ -312,10 +345,15 @@ static bool
 NeedsDuckdbExecution(CopyStmt *stmt) {
 	/* Copy `filename` should start with S3/GS/R2 prefix */
 	if (stmt->filename != NULL) {
-		if (CheckPrefix(stmt->filename, s3_filename_prefix) || CheckPrefix(stmt->filename, gcs_filename_prefix) ||
-		    CheckPrefix(stmt->filename, r2_filename_prefix)) {
+		if (CheckPrefix(stmt->filename, "s3://") || CheckPrefix(stmt->filename, "r2://") ||
+		    CheckPrefix(stmt->filename, "gcs://") || CheckPrefix(stmt->filename, "gs://") ||
+		    CheckPrefix(stmt->filename, "http://") || CheckPrefix(stmt->filename, "https://") ||
+		    CheckPrefix(stmt->filename, "az://") || CheckPrefix(stmt->filename, "azure://") ||
+		    CheckPrefix(stmt->filename, "abfs://") || CheckPrefix(stmt->filename, "abfss://")) {
+
 			return true;
 		}
+
 		if (pg_str_endswith(stmt->filename, ".parquet") || pg_str_endswith(stmt->filename, ".json") ||
 		    pg_str_endswith(stmt->filename, ".ndjson") || pg_str_endswith(stmt->filename, ".jsonl") ||
 		    pg_str_endswith(stmt->filename, ".gz") || pg_str_endswith(stmt->filename, ".zst")) {
@@ -337,7 +375,10 @@ NeedsDuckdbExecution(CopyStmt *stmt) {
 		 * table. For COPY ... TO this is not the case, because we can use
 		 * Postgres its COPY implementation on duckdb tables.
 		 */
-		Relation rel = table_openrv(stmt->relation, AccessShareLock);
+		Relation rel = OpenCopyRelation(stmt, true);
+		if (!rel) {
+			return false;
+		}
 		bool is_duckdb_table = pgduckdb::IsDuckdbTable(rel);
 		table_close(rel, NoLock);
 		/* We do support duckdb tables */
@@ -346,9 +387,49 @@ NeedsDuckdbExecution(CopyStmt *stmt) {
 	return false;
 }
 
+/*
+ * Neither Postgres nor DuckDB can copy from a DuckDB foreign table: Postgres
+ * does not read foreign tables in COPY, and for DuckDB the table does not
+ * exist. Both can copy the result of a query though, so
+ *
+ *   COPY foreign_table (a, b) TO ...
+ *
+ * is changed into
+ *
+ *   COPY (SELECT a, b FROM foreign_table) TO ...
+ */
+static void
+CopyForeignTableAsQuery(CopyStmt *copy_stmt) {
+	if (copy_stmt->relation == nullptr || copy_stmt->is_from) {
+		return;
+	}
+
+	Oid relid = RangeVarGetRelid(copy_stmt->relation, AccessShareLock, true);
+	if (!pgduckdb::pgduckdb_is_foreign_relation(relid)) {
+		return;
+	}
+
+	StringInfoData select_query;
+	initStringInfo(&select_query);
+	appendStringInfoString(&select_query, "SELECT ");
+	if (copy_stmt->attlist == NIL) {
+		appendStringInfoChar(&select_query, '*');
+	} else {
+		appendStringInfoString(&select_query, CommaSeparatedQuotedList(copy_stmt->attlist));
+	}
+	appendStringInfo(&select_query, " FROM %s",
+	                 quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid)));
+
+	RawStmt *raw_stmt = linitial_node(RawStmt, raw_parser(select_query.data, RAW_PARSE_DEFAULT));
+	copy_stmt->query = raw_stmt->stmt;
+	copy_stmt->relation = nullptr;
+	copy_stmt->attlist = NIL;
+}
+
 const char *
 MakeDuckdbCopyQuery(PlannedStmt *pstmt, const char *query_string, struct QueryEnvironment *query_env) {
 	CopyStmt *copy_stmt = (CopyStmt *)pstmt->utilityStmt;
+	CopyForeignTableAsQuery(copy_stmt);
 	bool needs_duckdb_execution = NeedsDuckdbExecution(copy_stmt);
 
 	if (needs_duckdb_execution) {
@@ -364,12 +445,16 @@ MakeDuckdbCopyQuery(PlannedStmt *pstmt, const char *query_string, struct QueryEn
 			 * creating a SELECT * query on the duckdb table, because COPY from
 			 * a duckdb query works fine.
 			 */
-			Relation rel = table_openrv(copy_stmt->relation, AccessShareLock);
-			bool is_duckdb_table = pgduckdb::IsDuckdbTable(rel);
-			table_close(rel, NoLock);
+			Relation rel = OpenCopyRelation(copy_stmt, true);
+			bool is_duckdb_table = rel && pgduckdb::IsDuckdbTable(rel);
+			Oid relid = rel ? RelationGetRelid(rel) : InvalidOid;
+			if (rel) {
+				table_close(rel, NoLock);
+			}
 			if (is_duckdb_table) {
-				char *select_query;
-				select_query = psprintf("SELECT * FROM %s", quote_identifier(get_rel_name(RelationGetRelid(rel))));
+				char *select_query = psprintf(
+				    "SELECT * FROM %s", quote_qualified_identifier(get_namespace_name_or_temp(get_rel_namespace(relid)),
+				                                                   get_rel_name(relid)));
 				RawStmt *raw_stmt = linitial_node(RawStmt, raw_parser(select_query, RAW_PARSE_DEFAULT));
 				copy_stmt->query = raw_stmt->stmt;
 				copy_stmt->relation = nullptr;

@@ -4,6 +4,7 @@
 #include "pgduckdb/pgduckdb_guc.hpp"
 #include "pgduckdb/pgduckdb_ddl.hpp"
 #include "pgduckdb/pgduckdb_hooks.hpp"
+#include "pgduckdb/pgduckdb_types.hpp"
 #include "pgduckdb/pgduckdb_planner.hpp"
 #include "pgduckdb/pg/string_utils.hpp"
 
@@ -12,17 +13,22 @@ extern "C" {
 #include "access/tableam.h"
 #include "access/relation.h"
 #include "catalog/pg_type.h"
+#include "commands/defrem.h"
 #include "commands/event_trigger.h"
+#include "commands/prepare.h"
 #include "fmgr.h"
 #include "catalog/pg_authid_d.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_foreign_server.h"
 #include "foreign/foreign.h"
 #include "funcapi.h"
 #include "nodes/print.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "nodes/value.h"
 #include "optimizer/optimizer.h"
 #include "parser/analyze.h"
+#include "parser/parsetree.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/syscache.h"
@@ -31,13 +37,18 @@ extern "C" {
 #include "commands/tablecmds.h"
 #include "executor/spi.h"
 #include "miscadmin.h"
+#include "lib/stringinfo.h"
 #include "rewrite/rewriteHandler.h"
+#include "utils/acl.h"
+#include "utils/ruleutils.h"
+#include "utils/formatting.h"
 
 #include "pgduckdb/vendor/pg_ruleutils.h"
 #include "pgduckdb/pgduckdb_ruleutils.h"
 }
 
 #include "pgduckdb/pgduckdb_guc.hpp"
+#include "pgduckdb/pgduckdb_foreign_tables.hpp"
 #include "pgduckdb/utility/cpp_wrapper.hpp"
 #include "pgduckdb/pgduckdb_duckdb.hpp"
 #include "pgduckdb/pgduckdb_background_worker.hpp"
@@ -51,6 +62,243 @@ extern "C" {
 namespace pgduckdb {
 DDLType top_level_duckdb_ddl_type = DDLType::NONE;
 bool refreshing_materialized_view = false;
+
+/*
+ * Returns the columns that DuckDB finds in the source of a foreign table, as
+ * a list of ColumnDefs. The source is given as the call of the DuckDB table
+ * function that reads it. DuckDB objects are alive in here, so errors are
+ * thrown as exceptions instead of raised with ereport.
+ */
+static List *
+InferForeignTableColumns(const char *function_call) {
+	std::string query = std::string("SELECT * FROM ") + function_call + " LIMIT 0";
+	elog(DEBUG1, "(PGDuckDB/InferForeignTableColumns) %s", query.c_str());
+
+	auto connection = pgduckdb::DuckDBManager::GetConnection();
+	auto prepared = connection->context->Prepare(query);
+	if (prepared->HasError()) {
+		prepared->GetErrorObject().Throw("Could not infer the columns of the foreign table: ");
+	}
+
+	const auto &types = prepared->GetTypes();
+	const auto &names = prepared->GetNames();
+	if (types.empty()) {
+		throw duckdb::InvalidInputException("Could not infer the columns of the foreign table");
+	}
+
+	List *columns = NIL;
+	for (duckdb::idx_t i = 0; i < types.size(); i++) {
+		const std::string &col_name = names[i].GetIdentifierName();
+		if (col_name.length() >= NAMEDATALEN) {
+			throw duckdb::InvalidInputException(
+			    "Column name \"%s\" of the foreign table is too long, the maximum is %d bytes", col_name,
+			    NAMEDATALEN - 1);
+		}
+
+		Oid postgres_type = pgduckdb::GetPostgresDuckDBType(types[i], true);
+		int32 typmod = pgduckdb::GetPostgresDuckDBTypemod(types[i]);
+		ColumnDef *column_def = makeNode(ColumnDef);
+		column_def->colname = pstrdup(col_name.c_str());
+		column_def->typeName = makeTypeNameFromOid(postgres_type, typmod);
+		column_def->is_local = true;
+		columns = lappend(columns, column_def);
+	}
+	return columns;
+}
+
+/*
+ * Takes the option with the given name out of the options of a CREATE FOREIGN
+ * TABLE statement and returns its value, or nullptr if it's not there.
+ */
+static char *
+TakeForeignTableOption(List **options, const char *name) {
+	char *value = nullptr;
+	ListCell *cell;
+	foreach (cell, *options) {
+		DefElem *def = (DefElem *)lfirst(cell);
+		if (pg_strcasecmp(def->defname, name) != 0) {
+			continue;
+		}
+
+		if (value != nullptr) {
+			ereport(ERROR, (errcode(ERRCODE_SYNTAX_ERROR), errmsg("option \"%s\" provided more than once", name)));
+		}
+		value = pstrdup(defGetString(def));
+		*options = foreach_delete_current(*options, cell);
+	}
+	return value;
+}
+
+static List *
+AppendForeignTableOption(List *options, const char *name, const char *value) {
+	return lappend(options, makeDefElem(pstrdup(name), (Node *)makeString(pstrdup(value)), -1));
+}
+
+bool
+IsMotherDuckView(Form_pg_class relation) {
+	if (relation->relkind != RELKIND_VIEW) {
+		return false;
+	}
+
+	SPI_connect();
+
+	Oid saved_userid;
+	int sec_context;
+	auto save_nestlevel = NewGUCNestLevel();
+	SetConfigOption("search_path", "pg_catalog, pg_temp", PGC_USERSET, PGC_S_SESSION);
+	SetConfigOption("duckdb.force_execution", "false", PGC_USERSET, PGC_S_SESSION);
+	GetUserIdAndSecContext(&saved_userid, &sec_context);
+	SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID, sec_context | SECURITY_LOCAL_USERID_CHANGE);
+	Oid arg_types[] = {OIDOID};
+	Datum values[] = {ObjectIdGetDatum(relation->oid)};
+	int ret = SPI_execute_with_args(R"(
+			SELECT FROM duckdb.tables WHERE relid = $1 LIMIT 1;
+								 )",
+	                                lengthof(arg_types), arg_types, values, NULL, false, 0);
+
+	if (ret != SPI_OK_SELECT) {
+		elog(ERROR, "SPI_exec failed: error code %s", SPI_result_code_string(ret));
+	}
+
+	/* Revert back to original privileges */
+	SetUserIdAndSecContext(saved_userid, sec_context);
+	AtEOXact_GUC(false, save_nestlevel);
+
+	bool found = SPI_processed > 0;
+	SPI_finish();
+	return found;
+}
+
+bool
+IsMotherDuckView(Relation relation) {
+	return IsMotherDuckView(relation->rd_rel);
+}
+
+static bool
+ContainsMotherDuckRelation(Node *node, void *context) {
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, RangeVar)) {
+		RangeVar *range_var = (RangeVar *)node;
+		Oid relid = RangeVarGetRelid(range_var, AccessShareLock, true);
+		if (OidIsValid(relid)) {
+			Relation rel = relation_open(relid, AccessShareLock);
+			if (rel->rd_rel->relkind == RELKIND_VIEW || rel->rd_rel->relkind == RELKIND_RELATION) {
+				/* Check if the relation is a MotherDuck view or table */
+				if (pgduckdb::IsMotherDuckView(rel) || pgduckdb::IsDuckdbTable(rel)) {
+					relation_close(rel, NoLock);
+					return true;
+				}
+			}
+			relation_close(rel, NoLock);
+		}
+	}
+
+	/* Continue walking the tree */
+#if PG_VERSION_NUM >= 160000
+	return raw_expression_tree_walker(node, ContainsMotherDuckRelation, context);
+#else
+	return raw_expression_tree_walker(node, (bool (*)())((void *)ContainsMotherDuckRelation), context);
+#endif
+}
+
+static bool
+NeedsToBeMotherDuckView(ViewStmt *stmt, char *schema_name) {
+	if (!IsMotherDuckEnabled()) {
+		return false;
+	}
+
+	if (pgduckdb::duckdb_force_motherduck_views) {
+		return true;
+	}
+
+	if (pgduckdb::is_background_worker) {
+		return true;
+	}
+
+	if (pgduckdb::top_level_duckdb_ddl_type == DDLType::RENAME_VIEW) {
+		return true;
+	}
+
+	if (pgduckdb::IsDuckdbSchemaName(schema_name)) {
+		return true;
+	}
+
+	return pgduckdb::ContainsMotherDuckRelation(stmt->query, NULL);
+}
+
+FuncExpr *
+GetDuckdbViewExprFromQuery(Query *query) {
+	if (query->commandType != CMD_SELECT) {
+		return NULL;
+	}
+
+	RangeTblEntry *rte = NULL;
+	foreach_ptr(Node, from_node, query->jointree->fromlist) {
+		if (IsA(from_node, RangeTblRef)) {
+			int varno = ((RangeTblRef *)from_node)->rtindex;
+			RangeTblEntry *rte_temp = rt_fetch(varno, query->rtable);
+
+			if (!rte_temp->inFromCl)
+				continue;
+
+			if (rte) {
+				/*
+				 * Found multiple RTEs in the FROM clause, which means it isn't
+				 * a duckdb.view query.
+				 */
+				return NULL;
+			}
+
+			rte = rte_temp;
+		} else {
+			/*
+			 * Found something else in the FROM clause, which means it isn't
+			 * a duckdb.view query.
+			 */
+			return NULL;
+		}
+	}
+
+	if (rte == NULL) {
+		/*
+		 * No RTE found in the FROM clause, which means it isn't a duckdb.view
+		 * query.
+		 */
+		return NULL;
+	}
+
+	if (rte->rtekind != RTE_FUNCTION) {
+		return NULL;
+	}
+
+	if (list_length(rte->functions) != 1) {
+		return NULL;
+	}
+
+	RangeTblFunction *rt_func = (RangeTblFunction *)linitial(rte->functions);
+
+	if (rt_func->funcexpr == NULL || !IsA(rt_func->funcexpr, FuncExpr)) {
+		return NULL;
+	}
+
+	FuncExpr *func_expr = (FuncExpr *)rt_func->funcexpr;
+
+	Oid function_oid = func_expr->funcid;
+
+	if (!pgduckdb::IsDuckdbOnlyFunction(function_oid)) {
+		return NULL;
+	}
+
+	auto func_name = get_func_name(function_oid);
+	if (strcmp(func_name, "view") != 0) {
+		return NULL;
+	}
+
+	return func_expr;
+}
+
 } // namespace pgduckdb
 
 /*
@@ -60,24 +308,57 @@ bool refreshing_materialized_view = false;
  */
 static bool ctas_skip_data = false;
 
+/*
+ * The number of rows that CREATE TABLE AS inserted into a DuckDB table, or -1
+ * if the statement that's currently being executed did not insert any. Postgres
+ * does not run the query for a DuckDB table, so it also does not report the
+ * rows. We need to do that ourselves in the utility hook.
+ */
+static int64 ctas_inserted_rows = -1;
+
 static ProcessUtility_hook_type prev_process_utility_hook = NULL;
 
 /*
- * WrapQueryInQueryCall takes a query and wraps it an duckdb.query(...) call.
- * It then explicitly references all the columns and the types from the
- * original qeury its target list. So a query like this:
+ * EntrenchColumnsFromCall takes a function call that returns a duckdb.row type
+ * and returns a SELECT query. This SELECT query explicitly references all the
+ * columns and the types from the original Query its target list. So a query
+ * like this.
  *
- * SELECT r from read_csv('file.csv') r;
+ * The Query object matching:
  *
- * Would expand to:
+ * SELECT * FROM read_csv('file.csv');
+ *
+ * Together with the function call "read_csv('file.csv')" would result in the
+ * following query:
  *
  * SELECT r['id']::int AS id, r['name']::text AS name
- * FROM duckdb.query('SELECT * from system.main.read_csv(''file.csv'')') r;
+ * FROM read_csv(''file.csv'')') r;
  *
+ * query_string should originally contain the original query string, which is
+ * only used for error reporting. When the function returns this query_string
+ * will be set to the new one.
  */
-static Query *
-WrapQueryInDuckdbQueryCall(Query *query, List *target_list) {
-	char *duckdb_query_string = pgduckdb_get_querydef(query);
+static RawStmt *
+EntrenchColumnsFromCall(Query *query, const char *function_call, const char **query_string) {
+	/*
+	 * We call into our DuckDB planning logic directly here, to ensure that
+	 * this query is planned using DuckDB. This is needed for a CTAS into a
+	 * DuckDB table, where the query itself does not require DuckDB
+	 * execution. If we don't set force_execution to true, the query will
+	 * be planned using Postgres, but then later executed using DuckDB when
+	 * we actually write into the DuckDB table (possibly resulting in
+	 * different column types).
+	 */
+	pgduckdb::IsAllowedStatement(query, true);
+	PlannedStmt *plan = DuckdbPlanNode(query, CURSOR_OPT_PARALLEL_OK, true);
+
+	/*
+	 * This is where our custom code starts again. We use the target list of
+	 * the scan and not the one of the plan, because the DuckDB table should
+	 * get the types that DuckDB derived for the columns, while the plan casts
+	 * those to the types that Postgres derived.
+	 */
+	List *target_list = castNode(CustomScan, plan->planTree)->custom_scan_tlist;
 
 	StringInfo buf = makeStringInfo();
 	appendStringInfo(buf, "SELECT ");
@@ -94,7 +375,7 @@ WrapQueryInDuckdbQueryCall(Query *query, List *target_list) {
 		                 format_type_with_typemod(type, typemod), quote_identifier(tle->resname));
 	}
 
-	appendStringInfo(buf, " FROM duckdb.query(%s) r", quote_literal_cstr(duckdb_query_string));
+	appendStringInfo(buf, " FROM %s r", function_call);
 
 	List *parsetree_list = pg_parse_query(buf->data);
 
@@ -106,11 +387,35 @@ WrapQueryInDuckdbQueryCall(Query *query, List *target_list) {
 	if (list_length(parsetree_list) > 1)
 		ereport(ERROR,
 		        (errcode(ERRCODE_SYNTAX_ERROR), errmsg("BUG: pg_duckdb generated a command with multiple queries")));
+	*query_string = buf->data;
+	return (RawStmt *)linitial(parsetree_list);
+}
+
+/*
+ * WrapQueryInQueryCall takes a query and wraps it an duckdb.query(...) call.
+ * It then explicitly references all the columns and the types from the
+ * original qeury its target list. So a query like this:
+ *
+ * SELECT r from read_csv('file.csv') r;
+ *
+ * Would expand to:
+ *
+ * SELECT r['id']::int AS id, r['name']::text AS name
+ * FROM duckdb.query('SELECT * from system.main.read_csv(''file.csv'')') r;
+ *
+ */
+static Query *
+WrapQueryInDuckdbQueryCall(Query *query, const char *query_string) {
+	char *duckdb_query_string = pgduckdb_get_querydef(query);
+
+	char *function_call = psprintf("duckdb.query(%s)", quote_literal_cstr(duckdb_query_string));
+
+	RawStmt *raw_stmt = EntrenchColumnsFromCall(query, function_call, &query_string);
 
 #if PG_VERSION_NUM >= 150000
-	return parse_analyze_fixedparams((RawStmt *)linitial(parsetree_list), buf->data, NULL, 0, NULL);
+	return parse_analyze_fixedparams(raw_stmt, query_string, NULL, 0, NULL);
 #else
-	return parse_analyze((RawStmt *)linitial(parsetree_list), buf->data, NULL, 0, NULL);
+	return parse_analyze(raw_stmt, query_string, NULL, 0, NULL);
 #endif
 }
 
@@ -151,28 +456,79 @@ DropTablePreCheck(DropStmt *stmt) {
 	}
 }
 
+/*
+ * This is a DROP pre-check to check if a DROP VIEW command tries to drop both
+ * DuckDB and Postgres views. Doing so is not allowed within an explicit
+ * transaction. It also claims the command ID
+ */
+static void
+DropViewPreCheck(DropStmt *stmt) {
+	Assert(stmt->removeType == OBJECT_VIEW);
+	bool dropping_duckdb_views = false;
+	bool dropping_postgres_views = false;
+	foreach_node(List, obj, stmt->objects) {
+		/* check if view is duckdb view */
+		RangeVar *rel = makeRangeVarFromNameList(obj);
+		Oid relid = RangeVarGetRelid(rel, AccessShareLock, true);
+		if (!OidIsValid(relid)) {
+			/* Let postgres deal with this. It's possible that this is fine in
+			 * case of DROP ... IF EXISTS */
+			continue;
+		}
+
+		Relation relation = relation_open(relid, AccessShareLock);
+
+		if (pgduckdb::IsMotherDuckView(relation)) {
+			if (!dropping_duckdb_views) {
+				pgduckdb::ClaimCurrentCommandId();
+				dropping_duckdb_views = true;
+			}
+		} else {
+			dropping_postgres_views = true;
+		}
+		relation_close(relation, NoLock);
+	}
+
+	if (!pgduckdb::MixedWritesAllowed() && dropping_duckdb_views && dropping_postgres_views) {
+		elog(ERROR, "Dropping both DuckDB and non-DuckDB views in the same transaction is not supported");
+	}
+}
+
+static void DuckdbHandleCreateForeignTableStmt(CreateForeignTableStmt *stmt);
+static void CheckAlterForeignTableStmt(AlterTableStmt *stmt, Oid relation_oid);
+static void CheckNoForeignTableParents(List *parents);
 static void DuckdbHandleCreateForeignServerStmt(Node *parsetree);
 static void DuckdbHandleAlterForeignServerStmt(Node *parsetree);
 static void DuckdbHandleCreateUserMappingStmt(Node *parsetree);
 static void DuckdbHandleAlterUserMappingStmt(Node *parsetree);
+static bool DuckdbHandleRenameViewPre(RenameStmt *stmt);
+static bool DuckdbHandleViewStmtPre(Node *parsetree, PlannedStmt *pstmt, const char *query_string);
+static void DuckdbHandleViewStmtPost(Node *parsetree);
 
 static void
-DuckdbHandleDDL(PlannedStmt *pstmt, const char *query_string, ParamListInfo params) {
-	if (!pgduckdb::IsExtensionRegistered()) {
-		/* We're not installed, so don't mess with the query */
-		return;
-	}
-
+DuckdbHandleDDLPost(PlannedStmt *pstmt) {
 	Node *parsetree = pstmt->utilityStmt;
 
-	if (IsA(parsetree, TransactionStmt)) {
+	if (IsA(parsetree, ViewStmt)) {
 		/*
-		 * Don't do anything for transaction statements, we have the
-		 * transaction XactCallback functions to handle those in
-		 * pgduckdb_xact.cpp
+		 * Handle the ViewStmt here, so that we can wrap it in a
+		 * duckdb.query(...) call.
 		 */
-		return;
+		DuckdbHandleViewStmtPost(parsetree);
+	} else {
+		/* For other DDL statements, we just need to claim any CommandId that
+		 * was used during the Postgres processing of the DDL statement.
+		 */
+		pgduckdb::ClaimCurrentCommandId(true);
 	}
+}
+
+/*
+ * Returns true if we need to run the post hook
+ */
+static bool
+DuckdbHandleDDLPre(PlannedStmt *pstmt, const char *query_string) {
+	Node *parsetree = pstmt->utilityStmt;
 
 	/*
 	 * Time to check for disallowed mixed writes here. The handling for some of
@@ -183,6 +539,7 @@ DuckdbHandleDDL(PlannedStmt *pstmt, const char *query_string, ParamListInfo para
 
 	if (IsA(parsetree, CreateStmt)) {
 		auto stmt = castNode(CreateStmt, parsetree);
+		CheckNoForeignTableParents(stmt->inhRelations);
 
 		/* Default to duckdb AM for ddb$ schemas and disallow other AMs */
 		Oid schema_oid = RangeVarGetCreationNamespace(stmt->relation);
@@ -207,7 +564,7 @@ DuckdbHandleDDL(PlannedStmt *pstmt, const char *query_string, ParamListInfo para
 			pgduckdb::ClaimCurrentCommandId();
 		}
 
-		return;
+		return false;
 	} else if (IsA(parsetree, CreateTableAsStmt)) {
 		auto stmt = castNode(CreateTableAsStmt, parsetree);
 
@@ -224,7 +581,44 @@ DuckdbHandleDDL(PlannedStmt *pstmt, const char *query_string, ParamListInfo para
 		}
 		char *access_method = stmt->into->accessMethod ? stmt->into->accessMethod : default_table_access_method;
 		bool is_duckdb_table = strcmp(access_method, "duckdb") == 0;
+		bool is_create_materialized_view = stmt->into->viewQuery != NULL;
 		if (is_duckdb_table) {
+			/*
+			 * The DuckDB table is created, and filled, by
+			 * duckdb_create_table_trigger, which only runs for CREATE TABLE
+			 * and CREATE TABLE AS. Other statements that create a relation
+			 * from a query would leave a relation in Postgres that has no
+			 * table in DuckDB, so they are not supported. SPI also asserts
+			 * that such a statement reports its rows, when it is executed
+			 * with data.
+			 */
+			if (is_create_materialized_view) {
+				ereport(ERROR,
+				        (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				         errmsg("Materialized views are not supported with the duckdb access method"),
+				         stmt->into->accessMethod
+				             ? 0
+				             : errhint("default_table_access_method is set to duckdb, use CREATE MATERIALIZED VIEW ... "
+				                       "USING heap to store the materialized view in Postgres.")));
+			}
+			if (stmt->is_select_into) {
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				                errmsg("SELECT ... INTO is not supported for DuckDB tables"),
+				                errhint("Use CREATE TABLE ... AS SELECT instead.")));
+			}
+
+			/*
+			 * CREATE TABLE ... AS EXECUTE wraps the ExecuteStmt in a utility
+			 * Query. We need the actual SELECT query to create the table in
+			 * DuckDB (and to fill it), so this is not supported.
+			 */
+			Query *ctas_query = castNode(Query, stmt->query);
+			if (ctas_query->commandType == CMD_UTILITY && IsA(ctas_query->utilityStmt, ExecuteStmt)) {
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				                errmsg("CREATE TABLE ... AS EXECUTE is not supported for DuckDB tables"),
+				                errhint("Use CREATE TABLE ... AS SELECT instead.")));
+			}
+
 			if (pgduckdb::top_level_duckdb_ddl_type != pgduckdb::DDLType::NONE) {
 				ereport(ERROR, (errcode(ERRCODE_INVALID_TABLE_DEFINITION),
 				                errmsg("Only one DuckDB table can be created in a single statement")));
@@ -241,13 +635,12 @@ DuckdbHandleDDL(PlannedStmt *pstmt, const char *query_string, ParamListInfo para
 			stmt->into->skipData = true;
 		}
 
-		bool is_create_materialized_view = stmt->into->viewQuery != NULL;
 		bool skips_planning = stmt->into->skipData || is_create_materialized_view;
 		if (!skips_planning) {
 			// No need to plan here as well, because standard_ProcessUtility
 			// will already plan the query and thus get the correct columns and
 			// their types.
-			return;
+			return false;
 		}
 
 		Query *original_query = castNode(Query, stmt->query);
@@ -287,7 +680,7 @@ DuckdbHandleDDL(PlannedStmt *pstmt, const char *query_string, ParamListInfo para
 
 		if (!needs_planning) {
 			// If we don't need planning let's not do anything though.
-			return;
+			return false;
 		}
 
 		MemoryContext oldcontext = CurrentMemoryContext;
@@ -309,24 +702,7 @@ DuckdbHandleDDL(PlannedStmt *pstmt, const char *query_string, ParamListInfo para
 		query = linitial_node(Query, rewritten);
 		Assert(query->commandType == CMD_SELECT);
 
-		Query *rewritten_query_copy = (Query *)copyObjectImpl(query);
-
-		/*
-		 * We call into our DuckDB planning logic directly here, to ensure that
-		 * this query is planned using DuckDB. This is needed for a CTAS into a
-		 * DuckDB table, where the query itself does not require DuckDB
-		 * execution. If we don't set force_execution to true, the query will
-		 * be planned using Postgres, but then later executed using DuckDB when
-		 * we actually write into the DuckDB table (possibly resulting in
-		 * different column types).
-		 */
-		pgduckdb::IsAllowedStatement(query, true);
-		PlannedStmt *plan = DuckdbPlanNode(query, query_string, CURSOR_OPT_PARALLEL_OK, params, true);
-
-		/* This is where our custom code starts again */
-		List *target_list = plan->planTree->targetlist;
-
-		Query *wrapped_query = WrapQueryInDuckdbQueryCall(rewritten_query_copy, target_list);
+		Query *wrapped_query = WrapQueryInDuckdbQueryCall(query, query_string);
 
 		/*
 		 * We need to use the same context as the original query, because it
@@ -349,9 +725,16 @@ DuckdbHandleDDL(PlannedStmt *pstmt, const char *query_string, ParamListInfo para
 			 */
 			MemoryContext view_query_context = GetMemoryChunkContext(stmt->into->viewQuery);
 			MemoryContextSwitchTo(view_query_context);
+#if PG_VERSION_NUM >= 180000
+			stmt->into->viewQuery = (Query *)copyObjectImpl(stmt->query);
+#else
 			stmt->into->viewQuery = (Node *)copyObjectImpl(stmt->query);
+#endif
 			MemoryContextSwitchTo(oldcontext);
 		}
+	} else if (IsA(parsetree, CreateForeignTableStmt)) {
+		DuckdbHandleCreateForeignTableStmt(castNode(CreateForeignTableStmt, parsetree));
+		return false;
 	} else if (IsA(parsetree, RefreshMatViewStmt)) {
 		/* We need to set the top level DDL type to REFRESH_MATERIALIZED_VIEW
 		 * here, because want ignore the value of duckdb.force_execution for
@@ -369,7 +752,9 @@ DuckdbHandleDDL(PlannedStmt *pstmt, const char *query_string, ParamListInfo para
 				elog(ERROR, "Creating ddb$ schemas is currently not supported");
 			}
 		}
-		return;
+		return false;
+	} else if (IsA(parsetree, ViewStmt)) {
+		return DuckdbHandleViewStmtPre(parsetree, pstmt, query_string);
 	} else if (IsA(parsetree, RenameStmt)) {
 		auto stmt = castNode(RenameStmt, parsetree);
 		if (stmt->renameType == OBJECT_SCHEMA) {
@@ -379,9 +764,27 @@ DuckdbHandleDDL(PlannedStmt *pstmt, const char *query_string, ParamListInfo para
 			if (pgduckdb::IsDuckdbSchemaName(stmt->newname)) {
 				elog(ERROR, "Changing a schema to a ddb$ schema is currently not supported");
 			}
-		} else if (stmt->renameType == OBJECT_TABLE || stmt->renameType == OBJECT_COLUMN) {
-			Oid relation_oid = RangeVarGetRelid(stmt->relation, AccessShareLock, false);
+		} else if (stmt->renameType == OBJECT_TABLE ||
+		           (stmt->renameType == OBJECT_COLUMN &&
+		            (stmt->relationType == OBJECT_TABLE || stmt->relationType == OBJECT_FOREIGN_TABLE))) {
+			Oid relation_oid = RangeVarGetRelid(stmt->relation, AccessExclusiveLock, true);
+			if (relation_oid == InvalidOid) {
+				/* Let postgres deal with this. It's possible that this is fine in
+				 * case of RENAME ... IF EXISTS */
+				return false;
+			}
+
+			if (stmt->renameType == OBJECT_COLUMN && pgduckdb::pgduckdb_is_foreign_relation(relation_oid)) {
+				/* DuckDB finds a column in the file by the name that it has in the foreign table */
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				                errmsg("Renaming a column of a DuckDB foreign table is not supported")));
+			}
 			Relation rel = RelationIdGetRelation(relation_oid);
+
+			if (rel->rd_rel->relkind == RELKIND_VIEW) {
+				RelationClose(rel);
+				return DuckdbHandleRenameViewPre(stmt);
+			}
 
 			if (pgduckdb::IsDuckdbTable(rel)) {
 				if (pgduckdb::top_level_duckdb_ddl_type != pgduckdb::DDLType::NONE) {
@@ -393,20 +796,27 @@ DuckdbHandleDDL(PlannedStmt *pstmt, const char *query_string, ParamListInfo para
 				pgduckdb::ClaimCurrentCommandId();
 			}
 			RelationClose(rel);
+		} else if (stmt->renameType == OBJECT_VIEW ||
+		           (stmt->renameType == OBJECT_COLUMN && stmt->relationType == OBJECT_VIEW)) {
+
+			return DuckdbHandleRenameViewPre(stmt);
 		}
 
-		return;
+		return false;
 	} else if (IsA(parsetree, DropStmt)) {
 		auto stmt = castNode(DropStmt, parsetree);
 		switch (stmt->removeType) {
 		case OBJECT_TABLE:
 			DropTablePreCheck(stmt);
 			break;
+		case OBJECT_VIEW:
+			DropViewPreCheck(stmt);
+			break;
 		default:
 			/* ignore anything else */
 			break;
 		}
-		return;
+		return false;
 	} else if (IsA(parsetree, AlterTableStmt)) {
 		auto stmt = castNode(AlterTableStmt, parsetree);
 		Oid relation_oid = RangeVarGetRelid(stmt->relation, AccessShareLock, false);
@@ -421,7 +831,13 @@ DuckdbHandleDDL(PlannedStmt *pstmt, const char *query_string, ParamListInfo para
 			pgduckdb::top_level_duckdb_ddl_type = pgduckdb::DDLType::ALTER_TABLE;
 			pgduckdb::ClaimCurrentCommandId();
 		}
+
+		if (pgduckdb::IsMotherDuckView(relation)) {
+			ereport(ERROR,
+			        (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("Altering a MotherDuck view is not supported")));
+		}
 		RelationClose(relation);
+		CheckAlterForeignTableStmt(stmt, relation_oid);
 	} else if (IsA(parsetree, AlterObjectSchemaStmt)) {
 		auto stmt = castNode(AlterObjectSchemaStmt, parsetree);
 		if (stmt->objectType == OBJECT_TABLE) {
@@ -436,16 +852,172 @@ DuckdbHandleDDL(PlannedStmt *pstmt, const char *query_string, ParamListInfo para
 		}
 	} else if (IsA(parsetree, CreateForeignServerStmt)) {
 		DuckdbHandleCreateForeignServerStmt(parsetree);
-		return;
+		return false;
 	} else if (IsA(parsetree, AlterForeignServerStmt)) {
 		DuckdbHandleAlterForeignServerStmt(parsetree);
-		return;
+		return false;
 	} else if (IsA(parsetree, CreateUserMappingStmt)) {
 		DuckdbHandleCreateUserMappingStmt(parsetree);
-		return;
+		return false;
 	} else if (IsA(parsetree, AlterUserMappingStmt)) {
 		DuckdbHandleAlterUserMappingStmt(parsetree);
+		return false;
+	}
+
+	return false;
+}
+
+/*
+ * A DuckDB foreign table is not read by Postgres, so it cannot be the parent
+ * of other tables: their rows would be missing from queries on it.
+ */
+static void
+CheckNoForeignTableParents(List *parents) {
+	foreach_node(RangeVar, parent, parents) {
+		Oid parent_oid = RangeVarGetRelid(parent, AccessShareLock, true);
+		if (pgduckdb::pgduckdb_is_foreign_relation(parent_oid)) {
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			                errmsg("Inheriting from a DuckDB foreign table is not supported")));
+		}
+	}
+}
+
+/*
+ * The definition of a DuckDB foreign table in Postgres is only what we use to
+ * build the query that reads it: the names of its columns and its options.
+ * Most of what ALTER TABLE can change has no meaning for such a table, or
+ * would make the table differ from the file that it reads without anybody
+ * noticing, e.g. the type of a column. So only the changes that we know to
+ * work are let through. Renaming the table and moving it to another schema
+ * work too, those are not ALTER TABLE statements for Postgres.
+ *
+ * A DuckDB foreign table also cannot be read through another table, as a
+ * partition or as an inheritance child, because Postgres would do that.
+ */
+static void
+CheckAlterForeignTableStmt(AlterTableStmt *stmt, Oid relation_oid) {
+	bool is_foreign_table = pgduckdb::pgduckdb_is_foreign_relation(relation_oid);
+	foreach_node(AlterTableCmd, cmd, stmt->cmds) {
+		if (is_foreign_table) {
+			switch (cmd->subtype) {
+			case AT_GenericOptions:
+			case AT_ChangeOwner:
+			case AT_DropColumn:
+				break;
+			default:
+				ereport(ERROR,
+				        (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				         errmsg("This ALTER TABLE command is not supported for DuckDB foreign tables"),
+				         errhint("The options, the owner, the name and the schema of the table can be changed, and "
+				                 "columns can be dropped. For other changes the table has to be created again.")));
+			}
+		} else if (cmd->subtype == AT_AttachPartition) {
+			Oid partition_oid = RangeVarGetRelid(castNode(PartitionCmd, cmd->def)->name, AccessShareLock, true);
+			if (pgduckdb::pgduckdb_is_foreign_relation(partition_oid)) {
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				                errmsg("A DuckDB foreign table cannot be a partition")));
+			}
+		} else if (cmd->subtype == AT_AddInherit) {
+			CheckNoForeignTableParents(list_make1(cmd->def));
+		}
+	}
+}
+
+/*
+ * Completes the definition of a DuckDB foreign table: its columns are taken
+ * from the source when the statement has none, and the options are stored in
+ * a normalized form that includes the DuckDB table function that reads the
+ * source.
+ */
+static void
+DuckdbHandleCreateForeignTableStmt(CreateForeignTableStmt *stmt) {
+	CheckNoForeignTableParents(stmt->base.inhRelations);
+
+	/* Postgres reports a server that does not exist */
+	ForeignServer *server = GetForeignServerByName(stmt->servername, true);
+	if (server == nullptr || server->fdwid != get_foreign_data_wrapper_oid("duckdb", true)) {
 		return;
+	}
+
+	if (!pgduckdb::IsForeignTableServer(server->serverid)) {
+		ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE),
+		                errmsg("Server \"%s\" cannot be used for foreign tables", stmt->servername),
+		                errhint("Use a server of the duckdb foreign data wrapper with type '%s', like \"duckdb\".",
+		                        FOREIGN_TABLE_SERVER_TYPE)));
+	}
+
+	if (stmt->base.inhRelations != NIL || stmt->base.partspec != NULL || stmt->base.partbound != NULL ||
+	    stmt->base.ofTypename != NULL || stmt->base.constraints != NIL) {
+		ereport(ERROR,
+		        (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+		         errmsg("DuckDB foreign tables do not support inheritance, partitions, constraints, or typed tables")));
+	}
+
+	/*
+	 * A column is a name and a type, nothing else of it is used. That's the
+	 * same as what ALTER TABLE accepts, see CheckAlterForeignTableStmt.
+	 */
+	ListCell *cell;
+	foreach (cell, stmt->base.tableElts) {
+		Node *element = (Node *)lfirst(cell);
+		if (!IsA(element, ColumnDef)) {
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			                errmsg("DuckDB foreign tables do not support LIKE clauses")));
+		}
+
+		ColumnDef *column = castNode(ColumnDef, element);
+		if (column->constraints != NIL) {
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			                errmsg("DuckDB foreign tables do not support column constraints and defaults")));
+		}
+		if (column->fdwoptions != NIL) {
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			                errmsg("The columns of a duckdb foreign table do not take options")));
+		}
+	}
+
+	/*
+	 * The reader is not meant to be set by users, but it's one of the options
+	 * that we store, so pg_dump puts it in the statements that it writes.
+	 */
+	char *location = pgduckdb::TakeForeignTableOption(&stmt->options, "location");
+	char *format = pgduckdb::TakeForeignTableOption(&stmt->options, "format");
+	char *options = pgduckdb::TakeForeignTableOption(&stmt->options, "options");
+	const char *reader = pgduckdb::TakeForeignTableOption(&stmt->options, "reader");
+
+	if (format != nullptr) {
+		format = asc_tolower(format, strlen(format));
+	}
+	reader = pgduckdb::ForeignTableReader(location, format, reader);
+
+	if (stmt->base.tableElts == NIL) {
+		/*
+		 * Postgres checks the privileges for creating the table when it
+		 * creates it, which is after we have read the location to find the
+		 * columns. Don't read anything for a role that cannot create the
+		 * table.
+		 */
+		RangeVarGetAndCheckCreationNamespace(stmt->base.relation, NoLock, NULL);
+#if PG_VERSION_NUM >= 160000
+		AclResult aclresult = object_aclcheck(ForeignServerRelationId, server->serverid, GetUserId(), ACL_USAGE);
+#else
+		AclResult aclresult = pg_foreign_server_aclcheck(server->serverid, GetUserId(), ACL_USAGE);
+#endif
+		if (aclresult != ACLCHECK_OK) {
+			aclcheck_error(aclresult, OBJECT_FOREIGN_SERVER, server->servername);
+		}
+
+		char *function_call = pgduckdb::BuildForeignTableFunctionCall(reader, location, options);
+		stmt->base.tableElts = pgduckdb::InferForeignTableColumns(function_call);
+	}
+
+	stmt->options = pgduckdb::AppendForeignTableOption(stmt->options, "location", location);
+	stmt->options = pgduckdb::AppendForeignTableOption(stmt->options, "reader", reader);
+	if (format != nullptr) {
+		stmt->options = pgduckdb::AppendForeignTableOption(stmt->options, "format", format);
+	}
+	if (options != nullptr) {
+		stmt->options = pgduckdb::AppendForeignTableOption(stmt->options, "options", options);
 	}
 }
 
@@ -514,13 +1086,336 @@ DuckdbHandleCreateUserMappingStmt(Node *parsetree) {
 	pgduckdb::CurrentServerOid = server->serverid;
 }
 
+#if PG_VERSION_NUM >= 150000
+static void
+UpdateDuckdbViewDefinition(Oid view_oid, const char *new_view_name) {
+	// Get the original view definition
+	Datum view_definition = DirectFunctionCall1(pg_get_viewdef, ObjectIdGetDatum(view_oid));
+	char *view_def_str = TextDatumGetCString(view_definition);
+
+	// Parse the view definition into an abstract syntax tree (AST)
+	List *parsetree_list = pg_parse_query(view_def_str);
+	if (list_length(parsetree_list) != 1) {
+		elog(ERROR, "Expected a single query, but got %d queries", list_length(parsetree_list));
+	}
+
+	RawStmt *raw_stmt = (RawStmt *)linitial(parsetree_list);
+
+	Query *query = parse_analyze_fixedparams(raw_stmt, view_def_str, NULL, 0, NULL);
+
+	FuncExpr *func_expr = pgduckdb::GetDuckdbViewExprFromQuery(query);
+	if (!func_expr) {
+		elog(ERROR, "Expected a duckdb.view function call in the view definition");
+	}
+
+	// Modify the third argument of the function call
+	if (list_length(func_expr->args) < 4) {
+		elog(ERROR, "duckdb.view function call does not have enough arguments");
+	}
+
+	Node *third_arg = (Node *)list_nth(func_expr->args, 2);
+	if (third_arg == NULL || !IsA(third_arg, Const)) {
+		elog(ERROR, "Expected the third argument of duckdb.view to be a constant");
+	}
+
+	Const *third_arg_const = (Const *)third_arg;
+	if (third_arg_const->consttype != TEXTOID) {
+		elog(ERROR, "Expected the third argument of duckdb.view to be a text constant");
+	}
+
+	third_arg_const->constvalue = CStringGetTextDatum(new_view_name);
+
+	// Reconstruct the modified view definition
+	char *new_view_def_str = pg_get_querydef(query, false);
+
+	char *current_view_name = get_rel_name(view_oid);
+	char *schema_name = get_namespace_name(get_rel_namespace(view_oid));
+	// Construct CREATE OR REPLACE VIEW statement
+	StringInfo create_view_sql = makeStringInfo();
+	appendStringInfo(create_view_sql, "CREATE OR REPLACE VIEW %s AS %s",
+	                 quote_qualified_identifier(schema_name, current_view_name), new_view_def_str);
+
+	// Execute the SQL statement to update the view
+	SPI_connect();
+	int ret = SPI_exec(create_view_sql->data, 0);
+	SPI_finish();
+
+	if (ret != SPI_OK_UTILITY) {
+		elog(ERROR, "Failed to execute CREATE OR REPLACE VIEW: %s", SPI_result_code_string(ret));
+	}
+#else
+static void
+UpdateDuckdbViewDefinition(Oid, const char *) {
+	ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+	                errmsg("Renaming DuckDB views is not supported in PostgreSQL versions older than 15.0")));
+#endif
+}
+
+static bool
+DuckdbHandleRenameViewPre(RenameStmt *stmt) {
+	Oid relation_oid = RangeVarGetRelid(stmt->relation, AccessExclusiveLock, true);
+	if (relation_oid == InvalidOid) {
+		/* Let postgres deal with this. It's possible that this is fine in
+		 * case of RENAME ... IF EXISTS */
+		return false;
+	}
+	Relation rel = RelationIdGetRelation(relation_oid);
+	if (!pgduckdb::IsMotherDuckView(rel)) {
+		RelationClose(rel);
+		return false; // Not a MotherDuck view, let Postgres handle it
+	}
+
+	if (pgduckdb::top_level_duckdb_ddl_type != pgduckdb::DDLType::NONE) {
+		ereport(ERROR, (errcode(ERRCODE_INVALID_TABLE_DEFINITION),
+		                errmsg("Only one DuckDB view can be renamed in a single statement")));
+	}
+
+	pgduckdb::top_level_duckdb_ddl_type = pgduckdb::DDLType::RENAME_VIEW;
+
+	if (stmt->renameType == OBJECT_COLUMN) {
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+		                errmsg("Renaming columns in MotherDuck views is not supported")));
+	}
+
+	pgduckdb::ClaimCurrentCommandId();
+
+	auto connection = pgduckdb::DuckDBManager::GetConnection(true);
+	pgduckdb::DuckDBQueryOrThrow(*connection, pgduckdb_get_rename_relationdef(relation_oid, stmt));
+	RelationClose(rel);
+
+	/* Now we need to replace the Postgres view to reference the new name in the duckdb.view(...) call */
+	UpdateDuckdbViewDefinition(relation_oid, stmt->newname);
+
+	pgduckdb::top_level_duckdb_ddl_type = pgduckdb::DDLType::NONE;
+
+	return true;
+}
+
+static bool
+DuckdbHandleViewStmtPre(Node *parsetree, PlannedStmt *pstmt, const char *query_string) {
+	auto stmt = castNode(ViewStmt, parsetree);
+	Oid schema_oid = RangeVarGetCreationNamespace(stmt->view);
+	char *schema_name = get_namespace_name(schema_oid);
+
+	if (pgduckdb::is_background_worker || pgduckdb::top_level_duckdb_ddl_type == pgduckdb::DDLType::RENAME_VIEW) {
+		/*
+		 * Both in the background worker and during a RENAME VIEW, we've
+		 * already prepared the view query correctly (i.e. it's wrapped in a
+		 * duckdb.view(...)) call. So we don't need to wrap it here again. We
+		 * also don't need to create the view in DuckDB in these cases, because
+		 * it's already there. So this is just a no-op.
+		 *
+		 * We do want to claim the current command ID though, as well as making
+		 * sure our Post hook is fired.
+		 */
+		pgduckdb::ClaimCurrentCommandId();
+		return true;
+	}
+
+	if (!pgduckdb::NeedsToBeMotherDuckView(stmt, schema_name)) {
+		// Let Postgres handle this view
+		return false;
+	}
+
+	pgduckdb::ClaimCurrentCommandId();
+
+	if (stmt->withCheckOption != NO_CHECK_OPTION) {
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+		                errmsg("views with WITH CHECK OPTION are not supported in DuckDB")));
+	}
+
+	if (stmt->options != NIL) {
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("views with in DuckDB do not support WITH")));
+	}
+
+	if (stmt->view->relpersistence != RELPERSISTENCE_PERMANENT) {
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("TEMPORARY views are not supported in DuckDB")));
+	}
+
+	/* This logic is copied from DefineView in the Postgres source code */
+	RawStmt *rawstmt = makeNode(RawStmt);
+	rawstmt->stmt = stmt->query;
+	rawstmt->stmt_location = pstmt->stmt_location;
+	rawstmt->stmt_len = pstmt->stmt_len;
+#if PG_VERSION_NUM >= 150000
+	Query *viewParse = parse_analyze_fixedparams(rawstmt, query_string, NULL, 0, NULL);
+#else
+	Query *viewParse = parse_analyze(rawstmt, query_string, NULL, 0, NULL);
+#endif
+
+	/*
+	 * The grammar should ensure that the result is a single SELECT Query.
+	 * However, it doesn't forbid SELECT INTO, so we have to check for that.
+	 */
+	if (!IsA(viewParse, Query))
+		elog(ERROR, "unexpected parse analysis result");
+	if (viewParse->utilityStmt != NULL && IsA(viewParse->utilityStmt, CreateTableAsStmt))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("views must not contain SELECT INTO")));
+	if (viewParse->commandType != CMD_SELECT)
+		elog(ERROR, "unexpected parse analysis result");
+
+	/*
+	 * Check for unsupported cases.  These tests are redundant with ones in
+	 * DefineQueryRewrite(), but that function will complain about a bogus ON
+	 * SELECT rule, and we'd rather the message complain about a view.
+	 */
+	if (viewParse->hasModifyingCTE)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+		                errmsg("views must not contain data-modifying statements in WITH")));
+	/* END OF COPIED LOGIC */
+
+	char *duckdb_query_string = pgduckdb_get_querydef((Query *)copyObjectImpl(viewParse));
+	List *db_and_schema = pgduckdb_db_and_schema(schema_name, "duckdb");
+
+	char *duckdb_db = (char *)linitial(db_and_schema);
+	char *duckdb_schema = (char *)lsecond(db_and_schema);
+
+	char *function_call =
+	    psprintf("duckdb.view(%s, %s, %s, %s)", quote_literal_cstr(duckdb_db), quote_literal_cstr(duckdb_schema),
+	             quote_literal_cstr(stmt->view->relname), quote_literal_cstr(duckdb_query_string));
+
+	RawStmt *wrapped_query = EntrenchColumnsFromCall(viewParse, function_call, &query_string);
+
+	MemoryContext query_context = GetMemoryChunkContext(stmt->query);
+	MemoryContext oldcontext = MemoryContextSwitchTo(query_context);
+	stmt->query = (Node *)copyObjectImpl(wrapped_query->stmt);
+	MemoryContextSwitchTo(oldcontext);
+
+	char *create_view_string = pgduckdb_get_viewdef(stmt, schema_name, stmt->view->relname, duckdb_query_string);
+
+	/* We're doing a cross-database writes, so want to use a transaction to
+	 * limit the duration of inconsistency. */
+	auto connection = pgduckdb::DuckDBManager::GetConnection(true);
+	pgduckdb::DuckDBQueryOrThrow(*connection, create_view_string);
+	return true;
+}
+
+static void
+DuckdbHandleViewStmtPost(Node *parsetree) {
+	auto stmt = castNode(ViewStmt, parsetree);
+
+	Relation rel = relation_openrv(stmt->view, AccessShareLock);
+	Oid relid = rel->rd_id;
+	auto default_db = pgduckdb::DuckDBManager::Get().GetDefaultDBName();
+	char *postgres_schema_name = get_namespace_name(rel->rd_rel->relnamespace);
+
+	const char *duckdb_db = (const char *)linitial(pgduckdb_db_and_schema(postgres_schema_name, "duckdb"));
+	relation_close(rel, NoLock);
+
+	Oid arg_types[] = {OIDOID, TEXTOID, TEXTOID, TEXTOID};
+	Datum values[] = {ObjectIdGetDatum(relid), CStringGetTextDatum(duckdb_db), 0,
+	                  CStringGetTextDatum(default_db.c_str())};
+	char nulls[] = {' ', ' ', 'n', ' '};
+
+	if (pgduckdb::doing_motherduck_sync) {
+		values[2] = CStringGetTextDatum(pgduckdb::current_motherduck_catalog_version);
+		nulls[2] = ' ';
+	}
+
+	SPI_connect();
+
+	Oid saved_userid;
+	int sec_context;
+	auto save_nestlevel = NewGUCNestLevel();
+	SetConfigOption("search_path", "pg_catalog, pg_temp", PGC_USERSET, PGC_S_SESSION);
+	GetUserIdAndSecContext(&saved_userid, &sec_context);
+	SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID, sec_context | SECURITY_LOCAL_USERID_CHANGE);
+
+	pgduckdb::pg::SetForceAllowWrites(true);
+	int ret = SPI_execute_with_args(R"(
+			INSERT INTO duckdb.tables (relid, duckdb_db, motherduck_catalog_version, default_database)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (relid) DO UPDATE SET
+				duckdb_db = EXCLUDED.duckdb_db,
+				motherduck_catalog_version = EXCLUDED.motherduck_catalog_version,
+				default_database = EXCLUDED.default_database
+			)",
+	                                lengthof(arg_types), arg_types, values, nulls, false, 0);
+	pgduckdb::pg::SetForceAllowWrites(false);
+
+	/* Revert back to original privileges */
+	SetUserIdAndSecContext(saved_userid, sec_context);
+	AtEOXact_GUC(false, save_nestlevel);
+
+	if (ret != SPI_OK_INSERT) {
+		elog(ERROR, "SPI_exec failed: error code %s", SPI_result_code_string(ret));
+	}
+
+	SPI_finish();
+
+	ObjectAddress view_address = {
+	    .classId = RelationRelationId,
+	    .objectId = relid,
+	    .objectSubId = 0,
+	};
+	pgduckdb::RecordDependencyOnMDServer(&view_address);
+	ATExecChangeOwner(relid, pgduckdb::MotherDuckPostgresUserOid(), false, AccessExclusiveLock);
+
+	pgduckdb::ClaimCurrentCommandId(true);
+}
+
+/*
+ * The result columns of a query that reads DuckDB rows have placeholder types
+ * (duckdb.unresolved_type or duckdb.row) until DuckDB plans the query, which
+ * returns the actual types, possibly even a different number of columns. A
+ * prepared statement describes its result with the placeholder types though,
+ * so EXECUTE can never work: Postgres errors out because the result does not
+ * match, and older Postgres versions crash because they don't check this
+ * (#1018). So we reject such prepared statements right away with a hint.
+ */
+static void
+CheckPreparedStatementResultTypes(const char *name) {
+	PreparedStatement *prepared = FetchPreparedStatement(name, true);
+	TupleDesc result_desc = prepared->plansource->resultDesc;
+	if (!result_desc) {
+		return;
+	}
+
+	for (int i = 0; i < result_desc->natts; i++) {
+		Form_pg_attribute attr = TupleDescAttr(result_desc, i);
+		if (!pgduckdb_is_unresolved_type(attr->atttypid) && !pgduckdb_is_duckdb_row(attr->atttypid)) {
+			continue;
+		}
+
+		char *column_name = pstrdup(NameStr(attr->attname));
+		char *type_name = format_type_be(attr->atttypid);
+		/* Prepared statements are not transactional, so it would stay around */
+		DropPreparedStatement(name, false);
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+		                errmsg("(PGDuckDB/PREPARE) Prepared statements cannot return column \"%s\" of type %s",
+		                       column_name, type_name),
+		                errdetail("The actual type of such a column is only known when DuckDB executes the query."),
+		                errhint("Cast the column to its actual type, e.g. r['column']::int, and list the columns of a "
+		                        "DuckDB row instead of using *.")));
+	}
+}
+
 static void
 DuckdbUtilityHook_Cpp(PlannedStmt *pstmt, const char *query_string, bool read_only_tree, ProcessUtilityContext context,
                       ParamListInfo params, struct QueryEnvironment *query_env, DestReceiver *dest,
                       QueryCompletion *qc) {
+	/*
+	 * The statement of a cached plan is executed again later, e.g. when it's
+	 * part of a PL/pgSQL function or a prepared statement, so it has to stay
+	 * as it is. We change the statement in several places though, like when
+	 * COPY of a DuckDB table is turned into COPY of a query. So we work on a
+	 * copy, in the same way as standard_ProcessUtility does. It does not make
+	 * another copy, because we tell it that the tree is not read-only anymore.
+	 */
+	if (read_only_tree) {
+		pstmt = (PlannedStmt *)copyObjectImpl(pstmt);
+		read_only_tree = false;
+	}
+
 	Node *parsetree = pstmt->utilityStmt;
 	if (IsA(parsetree, CopyStmt)) {
-		auto copy_query = PostgresFunctionGuard(MakeDuckdbCopyQuery, pstmt, query_string, query_env);
+		/*
+		 * No PostgresFunctionGuard: it would hold the GlobalProcessLock while
+		 * MakeDuckdbCopyQuery plans the query, which also prepares it in
+		 * DuckDB. And there's no need for it, MakeDuckdbCopyQuery is plain C
+		 * and its errors can be raised from here.
+		 */
+		const char *copy_query = MakeDuckdbCopyQuery(pstmt, query_string, query_env);
 		if (copy_query) {
 			auto res = pgduckdb::DuckDBQueryOrThrow(copy_query);
 			auto chunk = res->Fetch();
@@ -545,16 +1440,83 @@ DuckdbUtilityHook_Cpp(PlannedStmt *pstmt, const char *query_string, bool read_on
 	bool prev_top_level_ddl = pgduckdb::IsStatementTopLevel();
 	pgduckdb::SetStatementTopLevel(context == PROCESS_UTILITY_TOPLEVEL);
 
-	DuckdbHandleDDL(pstmt, query_string, params);
+	bool needs_to_run_post = DuckdbHandleDDLPre(pstmt, query_string);
+	/*
+	 * Saved for the same reason as prev_top_level_ddl: this statement might be
+	 * executed by a CREATE TABLE AS that has inserted its rows already.
+	 */
+	int64 prev_ctas_inserted_rows = ctas_inserted_rows;
+	ctas_inserted_rows = -1;
 	prev_process_utility_hook(pstmt, query_string, read_only_tree, context, params, query_env, dest, qc);
+	if (ctas_inserted_rows >= 0 && qc) {
+		/*
+		 * We told Postgres to create the DuckDB table without data and
+		 * inserted the rows ourselves. Postgres reports the rows of a CREATE
+		 * TABLE AS with data as SELECT, and SPI expects that too.
+		 */
+		SetQueryCompletion(qc, CMDTAG_SELECT, ctas_inserted_rows);
+	}
+	ctas_inserted_rows = prev_ctas_inserted_rows;
+	if (needs_to_run_post) {
+		DuckdbHandleDDLPost(pstmt);
+	}
+
+	if (IsA(parsetree, PrepareStmt)) {
+		CheckPreparedStatementResultTypes(castNode(PrepareStmt, parsetree)->name);
+	}
 
 	pgduckdb::SetStatementTopLevel(prev_top_level_ddl);
+}
+
+static bool
+DuckdbShouldCallDDLHooks(PlannedStmt *pstmt) {
+	Node *parsetree = pstmt->utilityStmt;
+
+	/*
+	 * Normally we want to call IsExtensionRegistered for any activity. That
+	 * way we initialize our cache, and more importantly trigger start of the
+	 * background worker to sync MotherDuck tables.
+	 *
+	 * However, there are certain commands related to transaction isolation
+	 * that Postgres does not allow to run after any other query. So the
+	 * queries we do to initialize our cache interfere, then cause errors for
+	 * the command the user tried to execute.
+	 *
+	 * The first of such commands are BEGIN commands similar to this:
+	 *
+	 * BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+	 */
+	if (IsA(parsetree, TransactionStmt)) {
+		/*
+		 * We could explicitly only check for BEGIN, but any others won't be
+		 * the first query in a session anyway (so initializing caching doesn't
+		 * matter).
+		 *
+		 * Secondly, we also don't want to do anything for transaction
+		 * statements in this hook anyway. Anything related to transaction
+		 * management is our the XactCallback in pgduckdb_xact.cpp instead.
+		 */
+		return false;
+	}
+
+	/*
+	 * ... The second of such commands are SET TRANSACTION commands:
+	 */
+	if (IsA(parsetree, VariableSetStmt)) {
+		VariableSetStmt *stmt = castNode(VariableSetStmt, parsetree);
+		if (stmt->kind == VAR_SET_MULTI && StringHasPrefix(stmt->name, "TRANSACTION")) {
+			return false;
+		}
+	}
+
+	return pgduckdb::IsExtensionRegistered();
 }
 
 static void
 DuckdbUtilityHook(PlannedStmt *pstmt, const char *query_string, bool read_only_tree, ProcessUtilityContext context,
                   ParamListInfo params, struct QueryEnvironment *query_env, DestReceiver *dest, QueryCompletion *qc) {
-	if (!pgduckdb::IsExtensionRegistered()) {
+
+	if (!DuckdbShouldCallDDLHooks(pstmt)) {
 		return prev_process_utility_hook(pstmt, query_string, read_only_tree, context, params, query_env, dest, qc);
 	}
 
@@ -567,13 +1529,25 @@ DuckdbInitUtilityHook() {
 	ProcessUtility_hook = DuckdbUtilityHook;
 }
 
+namespace pgduckdb {
 /*
- * Truncates the given table in DuckDB.
+ * Truncates the given table in DuckDB, throwing a C++ exception on failure.
+ */
+void
+TruncateDuckdbTable(Oid relation_oid) {
+	auto name = PostgresFunctionGuard(pgduckdb_relation_name, relation_oid);
+	DuckDBQueryOrThrow(std::string("TRUNCATE ") + name);
+}
+} // namespace pgduckdb
+
+/*
+ * Truncates the given table in DuckDB. This is called from Table AM callbacks
+ * (e.g. during ON COMMIT DELETE ROWS processing), so any C++ exception needs
+ * to be converted to a Postgres error.
  */
 void
 DuckdbTruncateTable(Oid relation_oid) {
-	auto name = PostgresFunctionGuard(pgduckdb_relation_name, relation_oid);
-	pgduckdb::DuckDBQueryOrThrow(std::string("TRUNCATE ") + name);
+	InvokeCPPFunc(pgduckdb::TruncateDuckdbTable, relation_oid);
 }
 
 /*
@@ -584,7 +1558,7 @@ DuckdbTruncateTable(Oid relation_oid) {
  * ONCOMMIT_DROP, but this will also handle any new ON COMMIT clauses that
  * might be added to Postgres in future releases.
  */
-void
+static void
 CheckOnCommitSupport(OnCommitAction on_commit) {
 	switch (on_commit) {
 	case ONCOMMIT_NOOP:
@@ -687,6 +1661,16 @@ DECLARE_PG_FUNCTION(duckdb_create_table_trigger) {
 	Oid relid = DatumGetObjectId(relid_datum);
 	bool is_temporary = DatumGetBool(is_temporary_datum);
 
+	OnCommitAction on_commit;
+	if (IsA(parsetree, CreateStmt)) {
+		on_commit = castNode(CreateStmt, parsetree)->oncommit;
+	} else if (IsA(parsetree, CreateTableAsStmt)) {
+		on_commit = castNode(CreateTableAsStmt, parsetree)->into->onCommit;
+	} else {
+		elog(ERROR, "Unexpected parsetree type: %d", nodeTag(parsetree));
+	}
+	CheckOnCommitSupport(on_commit);
+
 	/*
 	 * We track the table oid in duckdb.tables so we can later check in our
 	 * duckdb_drop_trigger if the table was created using the duckdb access
@@ -694,7 +1678,7 @@ DECLARE_PG_FUNCTION(duckdb_create_table_trigger) {
 	 * temporary_duckdb_tables for more details.
 	 */
 	if (is_temporary) {
-		pgduckdb::RegisterDuckdbTempTable(relid);
+		pgduckdb::RegisterDuckdbTempTable(relid, on_commit == ONCOMMIT_DELETE_ROWS);
 	} else {
 		if (!pgduckdb::IsMotherDuckEnabled()) {
 			elog(ERROR, "Only TEMP tables are supported in DuckDB if MotherDuck support is not enabled");
@@ -703,7 +1687,7 @@ DECLARE_PG_FUNCTION(duckdb_create_table_trigger) {
 		Oid saved_userid;
 		int sec_context;
 		const char *postgres_schema_name = get_namespace_name_or_temp(get_rel_namespace(relid));
-		const char *duckdb_db = (const char *)linitial(pgduckdb_db_and_schema(postgres_schema_name, true));
+		const char *duckdb_db = (const char *)linitial(pgduckdb_db_and_schema(postgres_schema_name, "duckdb"));
 		auto default_db = pgduckdb::DuckDBManager::Get().GetDefaultDBName();
 
 		Oid arg_types[] = {OIDOID, TEXTOID, TEXTOID, TEXTOID};
@@ -738,7 +1722,7 @@ DECLARE_PG_FUNCTION(duckdb_create_table_trigger) {
 		    .objectSubId = 0,
 		};
 		pgduckdb::RecordDependencyOnMDServer(&table_address);
-		ATExecChangeOwner(relid, pgduckdb::MotherDuckPostgresUser(), false, AccessExclusiveLock);
+		ATExecChangeOwner(relid, pgduckdb::MotherDuckPostgresUserOid(), false, AccessExclusiveLock);
 	}
 
 	AtEOXact_GUC(false, save_nestlevel);
@@ -753,16 +1737,6 @@ DECLARE_PG_FUNCTION(duckdb_create_table_trigger) {
 	}
 
 	pgduckdb::ClaimCurrentCommandId(true);
-
-	if (IsA(parsetree, CreateStmt)) {
-		auto stmt = castNode(CreateStmt, parsetree);
-		CheckOnCommitSupport(stmt->oncommit);
-	} else if (IsA(parsetree, CreateTableAsStmt)) {
-		auto stmt = castNode(CreateTableAsStmt, parsetree);
-		CheckOnCommitSupport(stmt->into->onCommit);
-	} else {
-		elog(ERROR, "Unexpected parsetree type: %d", nodeTag(parsetree));
-	}
 
 	/*
 	 * pgduckdb_get_tabledef does a bunch of checks to see if creating the
@@ -787,7 +1761,9 @@ DECLARE_PG_FUNCTION(duckdb_create_table_trigger) {
 
 		std::string insert_string =
 		    std::string("INSERT INTO ") + pgduckdb_relation_name(relid) + " " + ctas_query_string;
-		pgduckdb::DuckDBQueryOrThrow(*connection, insert_string);
+		auto result = pgduckdb::DuckDBQueryOrThrow(*connection, insert_string);
+		auto chunk = result->Fetch();
+		ctas_inserted_rows = chunk && chunk->size() > 0 ? chunk->GetValue(0, 0).GetValue<int64_t>() : 0;
 	}
 
 	PG_RETURN_NULL();
@@ -864,7 +1840,7 @@ DECLARE_PG_FUNCTION(duckdb_drop_trigger) {
 	 * 1. Each table owns two types:
 	 *	 a. the composite type matching its columns
 	 *	 b. the array of that composite type
-	 * 2. There can also be many implicitely connected things to a table, like sequences/constraints/etc
+	 * 2. There can also be many implicitly connected things to a table, like sequences/constraints/etc
 	 *
 	 * So here we try to count all the objects that are not connected to a
 	 * table. Sadly at this stage the objects are already deleted, so there's
@@ -881,9 +1857,9 @@ DECLARE_PG_FUNCTION(duckdb_drop_trigger) {
 	 * want to start allowing this than it is to start disallowing it.
 	 */
 	int ret = SPI_exec(R"(
-		SELECT count(*)::bigint, (count(*) FILTER (WHERE object_type = 'table'))::bigint
+		SELECT count(*)::bigint, (count(*) FILTER (WHERE object_type IN ('table', 'view')))::bigint
 		FROM pg_catalog.pg_event_trigger_dropped_objects()
-		WHERE object_type NOT IN ('type', 'sequence', 'table constraint', 'index', 'default value', 'trigger', 'toast table')
+		WHERE object_type NOT IN ('type', 'sequence', 'table constraint', 'index', 'default value', 'trigger', 'toast table', 'rule')
 	)",
 	                   0);
 	if (ret != SPI_OK_SELECT) {
@@ -895,7 +1871,7 @@ DECLARE_PG_FUNCTION(duckdb_drop_trigger) {
 	}
 
 	int64 total_deleted;
-	int64 deleted_tables;
+	int64 deleted_relations;
 
 	{
 		HeapTuple tuple = SPI_tuptable->vals[0];
@@ -906,14 +1882,14 @@ DECLARE_PG_FUNCTION(duckdb_drop_trigger) {
 		}
 		total_deleted = DatumGetInt64(total_deleted_datum);
 
-		Datum deleted_tables_datum = SPI_getbinval(tuple, SPI_tuptable->tupdesc, 2, &isnull);
+		Datum deleted_relations_datum = SPI_getbinval(tuple, SPI_tuptable->tupdesc, 2, &isnull);
 		if (isnull) {
 			elog(ERROR, "Expected number of deleted tables but found NULL");
 		}
-		deleted_tables = DatumGetInt64(deleted_tables_datum);
+		deleted_relations = DatumGetInt64(deleted_relations_datum);
 	}
 
-	if (deleted_tables == 0) {
+	if (deleted_relations == 0) {
 		/*
 		 * No tables were deleted at all, thus also no duckdb tables. So no
 		 * need to do anything.
@@ -942,12 +1918,12 @@ DECLARE_PG_FUNCTION(duckdb_drop_trigger) {
 	ret = SPI_exec(R"(
 		DELETE FROM duckdb.tables
 		USING (
-			SELECT objid, schema_name, object_name
+			SELECT objid, schema_name, object_name, object_type
 			FROM pg_catalog.pg_event_trigger_dropped_objects()
-			WHERE object_type = 'table'
+			WHERE object_type in ('table', 'view')
 		) objs
 		WHERE relid = objid
-		RETURNING objs.schema_name, objs.object_name
+		RETURNING objs.schema_name, objs.object_name, objs.object_type
 		)",
 	               0);
 	pgduckdb::pg::SetForceAllowWrites(false);
@@ -966,7 +1942,7 @@ DECLARE_PG_FUNCTION(duckdb_drop_trigger) {
 	 */
 	duckdb::Connection *connection = nullptr;
 
-	int64 deleted_duckdb_tables = 0;
+	int64 deleted_duckdb_relations = 0;
 
 	/*
 	 * Now forward the DROP to DuckDB... but only if MotherDuck is actually
@@ -994,12 +1970,13 @@ DECLARE_PG_FUNCTION(duckdb_drop_trigger) {
 
 			char *postgres_schema_name = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 1);
 			char *table_name = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 2);
+			char *object_type = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 3);
 			char *drop_query =
-			    psprintf("DROP TABLE IF EXISTS %s.%s", pgduckdb_db_and_schema_string(postgres_schema_name, true),
-			             quote_identifier(table_name));
+			    psprintf("DROP %s IF EXISTS %s.%s", object_type,
+			             pgduckdb_db_and_schema_string(postgres_schema_name, "duckdb"), quote_identifier(table_name));
 			pgduckdb::DuckDBQueryOrThrow(*connection, drop_query);
 
-			deleted_duckdb_tables++;
+			deleted_duckdb_relations++;
 		}
 	}
 
@@ -1039,9 +2016,9 @@ DECLARE_PG_FUNCTION(duckdb_drop_trigger) {
 		}
 		char *table_name = SPI_getvalue(tuple, SPI_tuptable->tupdesc, 2);
 		pgduckdb::DuckDBQueryOrThrow(*connection,
-		                             std::string("DROP TABLE pg_temp.main.") + quote_identifier(table_name));
+		                             std::string("DROP TABLE IF EXISTS pg_temp.main.") + quote_identifier(table_name));
 		pgduckdb::UnregisterDuckdbTempTable(relid);
-		deleted_duckdb_tables++;
+		deleted_duckdb_relations++;
 	}
 
 	/*
@@ -1050,17 +2027,18 @@ DECLARE_PG_FUNCTION(duckdb_drop_trigger) {
 	 */
 	pgduckdb::SetStatementTopLevel(is_top_level);
 
-	if (!pgduckdb::MixedWritesAllowed() && deleted_duckdb_tables > 0) {
-		if (deleted_duckdb_tables < deleted_tables) {
-			elog(ERROR, "Dropping both DuckDB and non-DuckDB tables in the same transaction is not supported");
+	if (!pgduckdb::MixedWritesAllowed() && deleted_duckdb_relations > 0) {
+		if (deleted_duckdb_relations < deleted_relations) {
+			elog(ERROR, "Dropping both DuckDB and non-DuckDB relations in the same transaction is not supported");
 		}
 
-		if (deleted_duckdb_tables < total_deleted) {
-			elog(ERROR, "Dropping both DuckDB tables and non-DuckDB objects in the same transaction is not supported");
+		if (deleted_duckdb_relations < total_deleted) {
+			elog(ERROR,
+			     "Dropping both DuckDB relations and non-DuckDB objects in the same transaction is not supported");
 		}
 	}
 
-	if (deleted_duckdb_tables > 0) {
+	if (deleted_duckdb_relations > 0) {
 		pgduckdb::ClaimCurrentCommandId(true);
 	}
 
@@ -1195,7 +2173,7 @@ DECLARE_PG_FUNCTION(duckdb_alter_table_trigger) {
 		alter_table_stmt_string = pgduckdb_get_alter_tabledef(relid, alter_table_stmt);
 	} else if (IsA(trigdata->parsetree, RenameStmt)) {
 		RenameStmt *rename_stmt = (RenameStmt *)trigdata->parsetree;
-		alter_table_stmt_string = pgduckdb_get_rename_tabledef(relid, rename_stmt);
+		alter_table_stmt_string = pgduckdb_get_rename_relationdef(relid, rename_stmt);
 	} else {
 		elog(ERROR, "Unexpected parsetree type: %d", nodeTag(trigdata->parsetree));
 	}

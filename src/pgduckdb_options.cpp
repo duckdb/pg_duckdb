@@ -26,7 +26,7 @@ namespace pgduckdb {
 //
 // Technically we should do this under a lock to make sure no other connection
 // process is creating the same server, though this is unlikely to happen.
-std::string
+static std::string
 FindServerName(const char *server_prefix) {
 	auto oid = get_foreign_server_oid(server_prefix, true);
 	if (oid == InvalidOid) {
@@ -50,11 +50,14 @@ FindServerName(const char *server_prefix) {
 
 namespace pg {
 
-std::string
+static std::string
 ReadOptions(FunctionCallInfo fcinfo, int start, const std::vector<std::string> &names) {
 	std::ostringstream oss;
 	int opt_idx = start;
 	for (const auto &name : names) {
+		if (opt_idx >= PG_NARGS()) {
+			break;
+		}
 		auto value = GetArgString(fcinfo, opt_idx++);
 		if (value.empty()) {
 			continue;
@@ -64,7 +67,7 @@ ReadOptions(FunctionCallInfo fcinfo, int start, const std::vector<std::string> &
 			oss << ", ";
 		}
 
-		oss << name << " " << duckdb::KeywordHelper::WriteQuoted(value);
+		oss << name << " " << duckdb::KeywordHelper::WriteQuotedAndEscaped(value, '\'');
 	}
 	return oss.str();
 }
@@ -108,7 +111,8 @@ DECLARE_PG_FUNCTION(pgduckdb_enable_motherduck) {
 		if (default_database.empty()) {
 			query += ";";
 		} else {
-			query += " OPTIONS (default_database " + duckdb::KeywordHelper::WriteQuoted(default_database) + ");";
+			query += " OPTIONS (default_database " +
+			         duckdb::KeywordHelper::WriteQuotedAndEscaped(default_database, '\'') + ");";
 		}
 		auto ret = SPI_exec(query.c_str(), 0);
 		if (ret != SPI_OK_UTILITY) {
@@ -122,7 +126,7 @@ DECLARE_PG_FUNCTION(pgduckdb_enable_motherduck) {
 	{
 		// Create mapping for current user
 		auto query = "CREATE USER MAPPING FOR CURRENT_USER SERVER motherduck OPTIONS (token " +
-		             duckdb::KeywordHelper::WriteQuoted(token) + ");";
+		             duckdb::KeywordHelper::WriteQuotedAndEscaped(token, '\'') + ");";
 		auto ret = SPI_exec(query.c_str(), 0);
 		if (ret != SPI_OK_UTILITY) {
 			elog(ERROR, "Could not create USER MAPPING for current user: %s", SPI_result_code_string(ret));
@@ -162,7 +166,8 @@ DECLARE_PG_FUNCTION(pgduckdb_create_simple_secret) {
 		std::ostringstream create_server_query;
 		create_server_query << "CREATE SERVER " << server_name << " TYPE '" << type << "' FOREIGN DATA WRAPPER duckdb";
 
-		auto options = pgduckdb::pg::ReadOptions(fcinfo, 4, {"region", "url_style", "provider", "endpoint"});
+		auto options = pgduckdb::pg::ReadOptions(
+		    fcinfo, 4, {"region", "url_style", "provider", "endpoint", "scope", "validation", "use_ssl"});
 		if (!options.empty()) {
 			create_server_query << " OPTIONS (" << options << ")";
 		}
@@ -176,11 +181,12 @@ DECLARE_PG_FUNCTION(pgduckdb_create_simple_secret) {
 	{
 		std::ostringstream create_mapping_query;
 		create_mapping_query << "CREATE USER MAPPING FOR CURRENT_USER SERVER " << server_name << " OPTIONS (KEY_ID "
-		                     << duckdb::KeywordHelper::WriteQuoted(key) << ", SECRET "
-		                     << duckdb::KeywordHelper::WriteQuoted(secret);
+		                     << duckdb::KeywordHelper::WriteQuotedAndEscaped(key, '\'') << ", SECRET "
+		                     << duckdb::KeywordHelper::WriteQuotedAndEscaped(secret, '\'');
 
 		if (!session_token.empty()) {
-			create_mapping_query << ", session_token " << duckdb::KeywordHelper::WriteQuoted(session_token);
+			create_mapping_query << ", session_token "
+			                     << duckdb::KeywordHelper::WriteQuotedAndEscaped(session_token, '\'');
 		}
 
 		create_mapping_query << ");";
@@ -202,15 +208,22 @@ DECLARE_PG_FUNCTION(pgduckdb_create_azure_secret) {
 	SPI_connect();
 	auto server_name = pgduckdb::FindServerName("azure_secret");
 	{
-		auto create_server_query = "CREATE SERVER " + server_name + " TYPE 'azure' FOREIGN DATA WRAPPER duckdb";
-		auto ret = SPI_exec(create_server_query.c_str(), 0);
+		std::ostringstream create_server_query;
+		create_server_query << "CREATE SERVER " << server_name << " TYPE 'azure' FOREIGN DATA WRAPPER duckdb";
+
+		auto options = pgduckdb::pg::ReadOptions(fcinfo, 1, {"scope"});
+		if (!options.empty()) {
+			create_server_query << " OPTIONS (" << options << ")";
+		}
+
+		auto ret = SPI_exec(create_server_query.str().c_str(), 0);
 		if (ret != SPI_OK_UTILITY) {
 			elog(ERROR, "Could not create 'azure' SERVER: %s", SPI_result_code_string(ret));
 		}
 	}
 
 	auto query = "CREATE USER MAPPING FOR CURRENT_USER SERVER " + server_name + " OPTIONS (connection_string " +
-	             duckdb::KeywordHelper::WriteQuoted(connection_string) + ");";
+	             duckdb::KeywordHelper::WriteQuotedAndEscaped(connection_string, '\'') + ");";
 	auto ret = SPI_exec(query.c_str(), 0);
 	if (ret != SPI_OK_UTILITY) {
 		elog(ERROR, "Could not create 'azure' USER MAPPING: %s", SPI_result_code_string(ret));
@@ -248,7 +261,7 @@ DECLARE_PG_FUNCTION(pgduckdb_recycle_ddb) {
 	 * violate our assumptions about DuckDB its transaction lifecycle
 	 */
 	pgduckdb::pg::PreventInTransactionBlock("duckdb.recycle_ddb()");
-	pgduckdb::DuckDBManager::Get().Reset();
+	pgduckdb::DuckDBManager::Reset();
 	PG_RETURN_BOOL(true);
 }
 
@@ -298,6 +311,14 @@ DECLARE_PG_FUNCTION(duckdb_map_in) {
 }
 
 DECLARE_PG_FUNCTION(duckdb_map_out) {
+	return textout(fcinfo);
+}
+
+DECLARE_PG_FUNCTION(duckdb_variant_in) {
+	elog(ERROR, "Creating the duckdb.variant type is not supported");
+}
+
+DECLARE_PG_FUNCTION(duckdb_variant_out) {
 	return textout(fcinfo);
 }
 

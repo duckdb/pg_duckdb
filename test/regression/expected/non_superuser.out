@@ -15,12 +15,12 @@ SELECT * FROM t;
 -- Should fail
 SET ROLE user2;
 SELECT * FROM t;
-ERROR:  permission denied for table t
+ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) Executor Error: (PGDuckDB/Init) permission denied for table t
 -- Should fail because we're not allowed to read the internal tables by default
 SELECT * from duckdb.tables;
-ERROR:  permission denied for table tables
+ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) Executor Error: (PGDuckDB/Init) permission denied for table tables
 SELECT * from duckdb.extensions;
-ERROR:  permission denied for table extensions
+ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) Executor Error: (PGDuckDB/Init) permission denied for table extensions
 -- Should fail because any Postgres tables accesesd from DuckDB will have their
 -- permissions checked even if it happens straight from DuckDB.
 SET duckdb.force_execution = false;
@@ -29,7 +29,10 @@ ERROR:  (PGDuckDB/pgduckdb_raw_query_cpp) Executor Error: (PGDuckDB/Init) permis
 SET duckdb.force_execution = true;
 -- read_csv from the local filesystem should be disallowed
 SELECT count(r['sepal.length']) FROM read_csv('../../data/iris.csv') r;
-ERROR:  (PGDuckDB/CreatePlan) Prepared query returned an error: 'Permission Error: File system LocalFileSystem has been disabled by configuration
+ERROR:  (PGDuckDB/CreatePlan) Prepared query returned an error: Permission Error: File system LocalFileSystem has been disabled by configuration
+
+LINE 1: SELECT count(r."sepal.length") AS count FROM system.main.read_csv('../../data/iris.csv'::text) r
+                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 CALL duckdb.recycle_ddb();
 -- It's allowed for users with pg_read_server_files and pg_write_server_files.
 SET ROLE user4;
@@ -62,27 +65,42 @@ SELECT * FROM t;
 SET duckdb.force_execution = true;
 -- Let's add RLS
 RESET ROLE;
+INSERT INTO t VALUES (1), (2), (3);
 ALTER TABLE t ENABLE ROW LEVEL SECURITY;
--- Should still be allowed, we're superuser
+CREATE POLICY t_policy ON t FOR SELECT USING (a <= 2);
+-- Should still see all rows, superusers bypass RLS
 SELECT * FROM t;
  a 
 ---
-(0 rows)
+ 1
+ 2
+ 3
+(3 rows)
 
--- Should fall back to PG execution, because we don't support RLS
+-- Should only see rows where a <= 2 due to RLS policy
 SET ROLE user1;
 SELECT * FROM t;
-WARNING:  (PGDuckDB/CreatePlan) Prepared query returned an error: 'Not implemented Error: Cannot use "t" relation in a DuckDB query, because RLS is enabled on it
  a 
 ---
-(0 rows)
+ 1
+ 2
+(2 rows)
 
--- Should fail because we require duckdb execution so no fallback
-SELECT public.approx_count_distinct(a) FROM t;
-ERROR:  (PGDuckDB/CreatePlan) Prepared query returned an error: 'Not implemented Error: Cannot use "t" relation in a DuckDB query, because RLS is enabled on it
+-- Should also enforce RLS via raw_query
 SET duckdb.force_execution = false;
 SELECT * FROM duckdb.raw_query($$ SELECT * FROM pgduckdb.public.t $$);
-ERROR:  (PGDuckDB/pgduckdb_raw_query_cpp) Not implemented Error: Cannot use "t" relation in a DuckDB query, because RLS is enabled on it
+NOTICE:  result: a	
+INTEGER	
+[ Rows: 2]
+1
+2
+
+
+ raw_query 
+-----------
+ 
+(1 row)
+
 SET duckdb.force_execution = true;
 -- Extension installation
 SET duckdb.force_execution = false;
@@ -112,7 +130,31 @@ SELECT * FROM duckdb.install_extension('iceberg');
 
 TRUNCATE duckdb.extensions;
 SET duckdb.force_execution = true;
+-- Test Issue #931
 RESET ROLE;
+CALL duckdb.recycle_ddb();
+ALTER SYSTEM SET duckdb.disabled_filesystems = 'LocalFileSystem';
+SELECT pg_reload_conf();
+ pg_reload_conf 
+----------------
+ t
+(1 row)
+
+CREATE USER admin_user IN ROLE duckdb_group;
+SET ROLE admin_user;
+CREATE TEMP TABLE duckdb_tbl (id int) USING DUCKDB;
+DROP TABLE duckdb_tbl;
+-- Cleanup
+RESET ROLE;
+CALL duckdb.recycle_ddb();
+ALTER SYSTEM SET duckdb.disabled_filesystems = '';
+SELECT pg_reload_conf();
+ pg_reload_conf 
+----------------
+ t
+(1 row)
+
+DROP USER admin_user;
 DROP TABLE t;
 DROP OWNED BY user1;
 DROP USER user1, user2, user3;

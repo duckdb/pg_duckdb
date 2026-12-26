@@ -371,6 +371,64 @@ INSERT INTO regclass_array_2d VALUES
     ('{{"pg_database","pg_tablespace"},{NULL,"pg_auth_members"}}');
 SELECT * FROM regclass_array_2d;
 
+-- Complex DuckDB array types testing
+
+-- Nested fixed-length ARRAY (issue #602): a fixed-length array whose child is
+-- itself a fixed-length array must round-trip as a multi-dimensional Postgres
+-- array, exercising the ARRAY recursion in AppendValueAtDimension.
+SELECT * FROM duckdb.query($$
+SELECT
+    CAST([[1, 2, 3], [4, 5, 6]] AS INT[3][2]) as fixed_nested_int,
+    CAST([['a', 'b'], ['c', 'd']] AS VARCHAR[2][2]) as fixed_nested_varchar
+$$);
+
+-- STRUCT arrays
+SELECT * FROM duckdb.query($$
+SELECT
+    [{'name': 'Alice', 'age': 30}, {'name': 'Bob', 'age': 25}] as people_array,
+    [{'name': 'Charlie', 'age': 35}] as single_person,
+    CAST([] AS STRUCT(name VARCHAR, age INTEGER)[]) as empty_array
+$$);
+
+-- UNION arrays
+SELECT * FROM duckdb.query($$
+SELECT
+    [union_value(str := 'hello'), union_value(str := 'world')] as string_union_array,
+    [union_value(num := 42), union_value(num := 100)] as number_union_array,
+    [CAST(union_value(num := 42) AS UNION(str VARCHAR, num INTEGER)), union_value(str := 'a100')] as mixed_union_array,
+    CAST([] AS UNION(str VARCHAR, num INTEGER)[]) as empty_union_array
+$$);
+
+-- MAP arrays
+SELECT * FROM duckdb.query($$
+SELECT
+    [map(['key1', 'key2'], [10, 20]), map(['a'], [100])] as map_array,
+    [map(['x', 'y', 'z'], [1, 2, 3])] as single_map,
+    CAST([] AS MAP(VARCHAR, INTEGER)[]) as empty_map_array
+$$);
+
+CREATE TABLE text_array_ctas AS SELECT * FROM duckdb.query($$
+    SELECT ['box office', 'hollywood', '2025 Predictions', 'Movies', 'Culture', 'Best of 2025'] as tags
+$$);
+
+CREATE TABLE json_array_ctas AS SELECT * FROM duckdb.query($$
+    SELECT [{'key': 'value'}, {'foo': 'bar'}]::JSON[] as data
+$$);
+
+SELECT * FROM text_array_ctas;
+SELECT * FROM json_array_ctas;
+
+-- Check column types
+SELECT attname, atttypid::regtype
+FROM pg_attribute
+WHERE attrelid IN ('text_array_ctas'::regclass, 'json_array_ctas'::regclass)
+  AND attnum > 0
+ORDER BY attrelid::regclass::text, attname;
+
+-- This was crashing before treating DuckDB varchar array as text array
+ANALYZE text_array_ctas;
+ANALYZE json_array_ctas;
+
 -- Cleanup
 DROP TABLE int_array_0d;
 DROP TABLE int_array_1d;
@@ -392,6 +450,8 @@ DROP TABLE numeric_array_1d;
 DROP TABLE uuid_array_1d;
 DROP TABLE json_array_1d;
 DROP TABLE jsonb_array_1d;
+DROP TABLE text_array_ctas;
+DROP TABLE json_array_ctas;
 DROP TABLE regclass_array_1d;
 DROP TABLE char_array_2d;
 DROP TABLE smallint_array_2d;
@@ -407,3 +467,27 @@ DROP TABLE float8_array_2d;
 DROP TABLE numeric_array_2d;
 DROP TABLE uuid_array_2d;
 DROP TABLE regclass_array_2d;
+
+-- Filters on an array column are evaluated by DuckDB. The other filters are
+-- still pushed down to the Postgres scan.
+CREATE TABLE array_filter(id INT, a INT[], t TEXT[], n INT[][]);
+INSERT INTO array_filter VALUES
+    (1, '{1,2}', '{a,"b''c"}', '{{1,2},{3,4}}'),
+    (2, '{3}', '{}', '{{5,6}}'),
+    (3, '{1,NULL}', '{x}', NULL),
+    (4, NULL, NULL, NULL);
+SET duckdb.log_pg_explain = true;
+SELECT id FROM array_filter WHERE a = ARRAY[1,2] AND id < 10;
+RESET duckdb.log_pg_explain;
+SELECT id FROM array_filter WHERE a <> ARRAY[1,2] ORDER BY id;
+SELECT id FROM array_filter WHERE a > ARRAY[1,2] ORDER BY id;
+SELECT id FROM array_filter WHERE a IS DISTINCT FROM ARRAY[1,2] ORDER BY id;
+SELECT id FROM array_filter WHERE a IN (ARRAY[1,2], ARRAY[3]) ORDER BY id;
+SELECT id FROM array_filter WHERE a = ARRAY[1,2] OR a = ARRAY[3] ORDER BY id;
+SELECT id FROM array_filter WHERE NOT (a = ARRAY[1,2]) ORDER BY id;
+SELECT id FROM array_filter WHERE a BETWEEN ARRAY[1,2] AND ARRAY[3,4] ORDER BY id;
+SELECT id FROM array_filter WHERE t = ARRAY['a', 'b''c'];
+SELECT id FROM array_filter WHERE t = ARRAY[]::text[];
+SELECT id FROM array_filter WHERE n = ARRAY[ARRAY[1,2], ARRAY[3,4]];
+SELECT l.id, r.id FROM array_filter l JOIN array_filter r ON l.a = r.a WHERE r.id < 3 ORDER BY 1;
+DROP TABLE array_filter;

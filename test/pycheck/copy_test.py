@@ -1,9 +1,10 @@
-from .utils import Cursor
-
-import pytest
-import psycopg.errors
-from pathlib import Path
 import json
+from pathlib import Path
+
+import psycopg.errors
+import pytest
+
+from .utils import Cursor, Postgres
 
 
 def test_copy_to_local(cur: Cursor, tmp_path: Path):
@@ -21,20 +22,27 @@ def test_copy_to_local(cur: Cursor, tmp_path: Path):
     with open(csv_path, "r") as file:
         content = file.read()
         expected_content = "id,name\n1,Alice\n2,Bob\n"
-        assert (
-            content == expected_content
-        ), f"Expected: {expected_content}, but got: {content}"
+        assert content == expected_content, (
+            f"Expected: {expected_content}, but got: {content}"
+        )
 
     # The above was using duckdb exection because duckdb.force_execution is
     # true by default in our tests. We can validate that by looking at the
     # error message.
     with pytest.raises(
         psycopg.errors.InternalError,
-        match='Binder Error: Unrecognized option CSV writer "unknown_option"',
+        match='Not implemented Error: Unrecognized option "unknown_option" for csv',
     ):
         cur.sql(
             f"COPY test_table TO '{csv_path}' WITH (FORMAT CSV, UNKNOWN_OPTION true)"
         )
+
+    # copying to relative paths is not allowed though, in accordance with
+    # Postgres behaviour to avoid overwriting datababase file accidentally.
+    with pytest.raises(
+        psycopg.errors.InvalidName, match="relative path not allowed for COPY to file"
+    ):
+        cur.sql("COPY test_table TO 'test_copy.csv' WITH (FORMAT CSV)")
 
     # Disabling duckdb.force_execution makes the query fail with a different
     # error.
@@ -55,6 +63,12 @@ def test_copy_to_local(cur: Cursor, tmp_path: Path):
         (1, "Alice"),
         (2, "Bob"),
     ]
+
+    # Again relative paths are not allowed for COPY TO
+    with pytest.raises(
+        psycopg.errors.InvalidName, match="relative path not allowed for COPY to file"
+    ):
+        cur.sql("COPY test_table TO 'test_copy.parquet' WITH (FORMAT PARQUET)")
 
     # We can copy the result of a DuckDB query using Postgres its COPY logic
     cur.sql(
@@ -162,6 +176,63 @@ def test_copy_to_stdout(cur: Cursor):
             pass
 
 
+def test_copy_to_stdout_shadowed_table(cur: Cursor, default_db_name):
+    """COPY of a DuckDB table copies the table that the statement names
+
+    Such a COPY is changed into a COPY of a query on the table. That query
+    should not depend on the search_path, which can put another table with the
+    same name first, or not contain the schema of the table at all.
+    """
+    # The schema of the test is the first one in the search_path
+    cur.sql("CREATE TABLE shadowed (id INT, name TEXT)")
+    cur.sql("INSERT INTO shadowed VALUES (100, 'Postgres')")
+    cur.sql("CREATE TEMP TABLE shadowed (id INT, name TEXT) USING duckdb")
+    cur.sql("INSERT INTO pg_temp.shadowed VALUES (1, 'Alice'), (2, 'Bob')")
+
+    for search_path in [f"{default_db_name}, pg_temp", "''"]:
+        cur.sql(f"SET search_path = {search_path}")
+        with cur.copy("COPY pg_temp.shadowed TO STDOUT") as copy:
+            assert list(copy.rows()) == [("1", "Alice"), ("2", "Bob")]
+
+    cur.sql(f"SET search_path = {default_db_name}, pg_temp")
+    with cur.copy("COPY shadowed TO STDOUT") as copy:
+        assert list(copy.rows()) == [("100", "Postgres")]
+
+
+def test_copy_cached_statement(cur: Cursor, tmp_path: Path):
+    """A COPY statement from a cached plan can be executed again
+
+    That's the case for a prepared statement and for a statement in PL/pgSQL.
+    Postgres can copy neither a DuckDB table nor a DuckDB foreign table to a
+    file, so such a COPY is changed into a COPY of a query. That change should
+    not be visible to the next execution.
+    """
+    csv_path = tmp_path / "test_copy.csv"
+    parquet_path = tmp_path / "test_copy.parquet"
+
+    cur.sql("CREATE TEMP TABLE duck_table (id INT, name TEXT) USING duckdb")
+    cur.sql("INSERT INTO duck_table VALUES (1, 'Alice'), (2, 'Bob')")
+    cur.sql(f"COPY duck_table TO '{parquet_path}'")
+    cur.sql(
+        f"CREATE FOREIGN TABLE foreign_table () SERVER duckdb OPTIONS (location '{parquet_path}')"
+    )
+
+    for force_execution in ["false", "true"]:
+        cur.sql(f"SET duckdb.force_execution = {force_execution}")
+        for table in ["duck_table", "foreign_table"]:
+            copy_query = f"COPY {table} TO '{csv_path}'"
+
+            for _ in range(3):
+                csv_path.unlink(missing_ok=True)
+                cur.execute(copy_query, prepare=True)
+                assert cur.statusmessage == "COPY 2"
+                assert "Alice" in csv_path.read_text()
+
+            csv_path.unlink()
+            cur.sql(f"DO $$ BEGIN FOR i IN 1..3 LOOP {copy_query}; END LOOP; END $$")
+            assert "Alice" in csv_path.read_text()
+
+
 def test_copy_from_local(cur: Cursor, tmp_path: Path):
     cur.sql("CREATE TEMP TABLE pg_table (id INT, name TEXT)")
     cur.sql("INSERT INTO pg_table (id, name) VALUES (1, 'Alice'), (2, 'Bob')")
@@ -207,16 +278,75 @@ def test_copy_from_local(cur: Cursor, tmp_path: Path):
     # If that's not possible (e.g. due to parquet), then we throw a clear error
     with pytest.raises(
         psycopg.errors.InternalError,
-        match="DuckDB does not support modififying Postgres tables",
+        match="DuckDB does not support INSERT without a subquery",
     ):
         cur.sql(
             f"COPY (INSERT INTO pg_table VALUES (1) RETURNING (id)) TO '{parquet_path}'"
         )
 
     with pytest.raises(
-        psycopg.errors.InternalError,
+        psycopg.errors.FeatureNotSupported,
         match="DuckDB COPY only supports SELECT statement",
     ):
         cur.sql(
             f"COPY (INSERT INTO duck_table VALUES (1) RETURNING (id)) TO '{parquet_path}'"
         )
+
+
+def test_copy_to_cancelled_foreign_table(pg: Postgres, cur: Cursor, tmp_path: Path):
+    """Cancelling a COPY ... TO that reads from a postgres_fdw table used to crash the backend (#974)"""
+    if not cur.sql(
+        "SELECT count(*) FROM pg_available_extensions WHERE name = 'postgres_fdw'"
+    ):
+        pytest.skip("postgres_fdw is not installed")
+
+    schema = cur.sql("SELECT current_schema()")
+    dbname = cur.sql("SELECT current_database()")
+    user = cur.sql("SELECT current_user")
+    cur.sql("CREATE EXTENSION postgres_fdw")
+    try:
+        cur.sql(f"""
+            CREATE SERVER loopback FOREIGN DATA WRAPPER postgres_fdw
+            OPTIONS (host '{pg.host}', port '{pg.port}', dbname '{dbname}',
+                     options '-c duckdb.force_execution=false')
+        """)
+        # Without an explicit user libpq connects as the OS user, which does not
+        # exist as a role in the test cluster.
+        cur.sql(
+            f"CREATE USER MAPPING FOR CURRENT_USER SERVER loopback OPTIONS (user '{user}')"
+        )
+        cur.sql("CREATE TABLE remote_src AS SELECT i FROM generate_series(1, 20) i")
+        # Every row takes a while to produce on the remote side, so the COPY
+        # is cancelled while the foreign scan waits for the remote fetch.
+        cur.sql(
+            "CREATE VIEW slow_remote AS SELECT i FROM remote_src WHERE pg_sleep(0.25) IS NOT NULL"
+        )
+        cur.sql(f"""
+            CREATE FOREIGN TABLE slow_ft (i int) SERVER loopback
+            OPTIONS (schema_name '{schema}', table_name 'slow_remote')
+        """)
+        cur.sql(f"""
+            CREATE FOREIGN TABLE fast_ft (i int) SERVER loopback
+            OPTIONS (schema_name '{schema}', table_name 'remote_src')
+        """)
+
+        # Open the connection to the foreign server first, so that the COPY
+        # below reuses it and the timeout can only hit during the remote fetch.
+        assert cur.sql("SELECT count(*) FROM fast_ft") == 20
+
+        cur.sql("SET statement_timeout = '1s'")
+        with pytest.raises(
+            psycopg.errors.QueryCanceled,
+            match="canceling statement due to statement timeout",
+        ):
+            cur.sql(f"COPY slow_ft TO '{tmp_path / 'slow_ft.parquet'}'")
+        cur.sql("RESET statement_timeout")
+
+        # The backend and its connection to the foreign server are still usable
+        cur.sql("SET duckdb.force_execution = false")
+        assert cur.sql("SELECT count(*) FROM fast_ft") == 20
+    finally:
+        cur.sql("RESET statement_timeout")
+        cur.sql("RESET duckdb.force_execution")
+        cur.sql("DROP SERVER IF EXISTS loopback CASCADE")
+        cur.sql("DROP EXTENSION postgres_fdw")

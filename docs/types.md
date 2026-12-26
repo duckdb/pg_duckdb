@@ -8,12 +8,20 @@ Able to read many [data types](https://www.postgresql.org/docs/current/datatype.
 - `text`/`varchar`/`bpchar`
 - `bit` related types, including both fixed and varied sized bit array
 - `bytea`/`blob`
-- `timestamp`/`timstampz`/`date`/`interval`/`timestamp_ns`/`timestamp_ms`/`timestamp_s`
+- `timestamp`/`timestamptz`/`date`/`interval`/`timestamp_ns`/`timestamp_ms`/`timestamp_s`
 - `boolean`
 - `uuid`
 - `json`/`jsonb`
 - `domain`
 - `arrays` for all of the above types, but see limitations below about multi-dimensional arrays
+
+## DuckDB-only types
+
+The following types are supported only within DuckDB queries and MotherDuck tables. These types cannot be stored in regular PostgreSQL tables, but can be used temporarily within queries (e.g., when using `duckdb.query()` or when DuckDB functions return such types):
+
+- `struct` - Complex structured data type with named fields
+- `map` - Key-value mapping type
+- `union` - Type that can hold values of different types
 
 ## Known limitations
 
@@ -21,19 +29,18 @@ The type support in `pg_duckdb` is not yet complete (and might never be). The
 following are known issues that you might run into. Feel free to contribute PRs
 to fix these limitations:
 
-1. `enum` types are not supported (PR is progress)
+1. `enum` types are not supported (PR is in progress)
 2. The DuckDB `decimal` type doesn't support the wide range of values that the Postgres `numeric` type does. To avoid errors when converting between the two, `numeric` is converted to `double precision` internally if `DuckDB` does not support the required precision. Obviously this might cause precision loss of the values.
-3. The DuckDB `STRUCT` type is not supported
-4. The DuckDB `timestamp_ns` type gets truncated to microseconds when it is converted to the Postgres `timestamp` type, which loses precision in the output. Operations on a `timestamp_ns` value, such as sorting/grouping/comparing, will use the full precision.
-5. `jsonb` columns are converted to `json` columns when reading from DuckDB. This is because DuckDB does not have a `jsonb` type.
-6. Many Postgres `json` and `jsonb` functions and operators are not implemented in DuckDB. Instead you can use DuckDB json functions and operators. See the [DuckDB documentation](https://duckdb.org/docs/data/json/json_functions) for more information on these functions.
-7. The DuckDB `tinyint` type is converted to a `char` type in Postgres. This is because Postgres does not have a `tinyint` type. This causes it to be displayed as a hex code instead of a regular number.
-8. Conversion between in Postgres multi-dimensional arrays and DuckDB nested `LIST`s in DuckDB can run into various problems, because neither database supports the thing that the other supports exactly. Specifically in Postgres it's allowed for different arrays in a column to have a different number of dimensions, e.g. `[1]` and `[[1], [2]]` can both occur in the same column. In DuckDB that's not allowed, i.e. the amount of nesting should always be the same. On the other hand, in DuckDB it's valid for different lists at the same nest-level to contain a different number of elements, e.g. `[[1], [1, 2]]`. This is not allowed in Postgres. So conversion between these types is only possible when the arrays follow the subset. Another possible problem that you can run into is that pg_duckdb uses the Postgres column metadata to determine the number of dimensions that an array has. Since Postgres doesn't complain when you add arrays of different dimensions, it's possible that the number of dimensions in the column metadata does not match the actual number of dimensions. To solve this you need to alter the column type:
+3. The DuckDB `timestamp_ns` type gets truncated to microseconds when it is converted to the Postgres `timestamp` type, which loses precision in the output. Operations on a `timestamp_ns` value, such as sorting/grouping/comparing, will use the full precision.
+4. `jsonb` columns are converted to `json` columns when reading from DuckDB. This is because DuckDB does not have a `jsonb` type.
+5. Many Postgres `json` and `jsonb` functions and operators are not implemented in DuckDB. Instead you can use DuckDB json functions and operators. See the [DuckDB documentation](https://duckdb.org/docs/data/json/json_functions) for more information on these functions.
+6. The DuckDB `tinyint` type is converted to a `char` type in Postgres. This is because Postgres does not have a `tinyint` type. This causes it to be displayed as a hex code instead of a regular number.
+7. Conversion between in Postgres multi-dimensional arrays and DuckDB nested `LIST`s in DuckDB can run into various problems, because neither database supports the thing that the other supports exactly. Specifically in Postgres it's allowed for different arrays in a column to have a different number of dimensions, e.g. `[1]` and `[[1], [2]]` can both occur in the same column. In DuckDB that's not allowed, i.e. the amount of nesting should always be the same. On the other hand, in DuckDB it's valid for different lists at the same nest-level to contain a different number of elements, e.g. `[[1], [1, 2]]`. This is not allowed in Postgres. So conversion between these types is only possible when the arrays follow the subset. Another possible problem that you can run into is that pg_duckdb uses the Postgres column metadata to determine the number of dimensions that an array has. Since Postgres doesn't complain when you add arrays of different dimensions, it's possible that the number of dimensions in the column metadata does not match the actual number of dimensions. To solve this you need to alter the column type:
     ```sql
     -- This configures the column to be a 3-dimensional array of text
     ALTER TABLE s ALTER COLUMN a SET DATA TYPE text[][][];
     ```
-9. For the `domain` actually, during the execution of the INSERT operation, the check regarding `domain` is conducted by PostgreSQL rather than DuckDB. When we execute the SELECT operation and the type of the queried field is a `domain`, we will convert it to the corresponding base type and let DuckDB handle it.
+8. For the `domain` actually, during the execution of the INSERT operation, the check regarding `domain` is conducted by PostgreSQL rather than DuckDB. When we execute the SELECT operation and the type of the queried field is a `domain`, we will convert it to the corresponding base type and let DuckDB handle it.
 
 ## Special types
 
@@ -52,6 +59,23 @@ Using `SELECT *` will result in the columns of this row being expanded, so your 
 ```sql
 SELECT * FROM read_parquet('file.parquet');
 ```
+
+#### Casts are required when inserting into a table
+
+When using `INSERT INTO some_table SELECT ...`, any column extracted with the `r['mycol']` syntax needs an explicit cast in the SELECT list. That's because such an expression is of the type [`duckdb.unresolved_type`](#duckdbunresolved_type), whose actual type is only known once DuckDB executes the query, but Postgres needs to know the type when it parses the INSERT statement. So without a cast you'll get an error like:
+
+```
+ERROR:  column "sepal_length" is of type double precision but expression is of type duckdb.unresolved_type
+HINT:  You will need to rewrite or cast the expression.
+```
+
+Which is easily fixed by adding a cast to the column's type:
+
+```sql
+INSERT INTO some_table SELECT r['sepal.length']::float FROM read_csv('iris.csv') r;
+```
+
+This is only necessary in the SELECT list, e.g. comparisons in a `WHERE` clause don't need a cast.
 
 #### Limitations in CTEs and Subqueries returning
 
@@ -114,7 +138,7 @@ SELECT * FROM mycte WHERE company = 'DuckDB Labs';
 -- ERROR:  42703: column "company" does not exist
 -- LINE 5: SELECT * FROM mycte WHERE company = 'DuckDB Labs';
 --                                   ^
--- HINT:  If you use DuckDB functions like read_parquet, you need to use the r['colname'] syntax to use columns. If you're already doing that, maybe you forgot to to give the function the r alias.
+-- HINT:  If you use DuckDB functions like read_parquet, you need to use the r['colname'] syntax to use columns. If you're already doing that, maybe you forgot to give the function the r alias.
 ```
 
 This is easy to work around by using the `r['colname']` syntax like so:
@@ -145,6 +169,8 @@ LINE 6:  some_func(r['somecol']) as somecol
 
 In such cases a simple workaround is often to add an explicit cast to the type that the function accepts, such as `some_func(r['somecol']::text) as somecol`. If this happens for builtin Postgres functions, please open an issue on the `pg_duckdb` repository. That way we can consider adding explicit support for these functions.
 
-### `duckdb.json`
+### `duckdb.any_json`
 
-The `duckdb.json` type is used as arguments to DuckDB JSON functions. This type exists so that these functions can take values of `json`, `jsonb` and `duckdb.unresolved_type`.
+The `duckdb.any_json` type is used as arguments to DuckDB JSON functions. This type exists so that these functions can take values of `json`, `jsonb` and `duckdb.unresolved_type`.
+
+Before version 1.2.3 this type was called `duckdb.json`. It was renamed because `pg_dump` identifies a cast by the names of its source and target types without their schemas, so the casts to `duckdb.json` could not be told apart from the casts to the `json` type of Postgres. Existing views that use the type keep working after `ALTER EXTENSION pg_duckdb UPDATE`. SQL text that spells out the old name, such as an explicit `::duckdb.json` cast in a query or in the body of a function, needs to be changed.
