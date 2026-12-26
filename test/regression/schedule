@@ -4,6 +4,7 @@ test: altered_tables
 test: approx_count_distinct
 test: array_problems
 test: array_constants
+test: bytea_constants
 test: array_type_support
 test: basic
 test: case_insensitivity

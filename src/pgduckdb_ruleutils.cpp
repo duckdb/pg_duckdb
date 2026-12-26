@@ -717,6 +717,34 @@ pgduckdb_append_array_const(Const *constval, StringInfo buf, int showtype) {
 	return true;
 }
 
+/*
+ * Writes a BYTEA constant with an escape sequence for every byte.
+ *
+ * Postgres writes all bytes as one hexadecimal number, like '\x01ff'. DuckDB
+ * reads such a string as a single byte that is followed by text, so for that
+ * constant it would return the bytes 01 66 66. It needs '\x01\xff' instead.
+ */
+bool
+pgduckdb_append_bytea_const(const Const *constval, StringInfo buf, int showtype) {
+	if (constval->constisnull || constval->consttype != BYTEAOID) {
+		return false;
+	}
+
+	bytea *value = DatumGetByteaPP(constval->constvalue);
+	const unsigned char *bytes = (const unsigned char *)VARDATA_ANY(value);
+	int length = VARSIZE_ANY_EXHDR(value);
+
+	appendStringInfoChar(buf, '\'');
+	for (int i = 0; i < length; i++) {
+		appendStringInfo(buf, "\\x%02x", bytes[i]);
+	}
+	appendStringInfoChar(buf, '\'');
+	if (showtype >= 0) {
+		appendStringInfoString(buf, "::bytea");
+	}
+	return true;
+}
+
 bool
 pgduckdb_subscript_has_custom_alias(Plan *plan, List *rtable, Var *subscript_var, char *colname) {
 	/* The first bit of this logic is taken from get_variable() */
