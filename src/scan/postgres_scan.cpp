@@ -304,6 +304,10 @@ ExpressionToString(const duckdb::Expression &expr, const duckdb::string &column_
 		if (value.IsNull()) {
 			return "NULL";
 		}
+		// DuckDB writes lists as [1, 2], which is not valid in Postgres. So let DuckDB evaluate such a filter itself.
+		if (value.type().IsNested()) {
+			return UnsupportedExpression("constant type", expr);
+		}
 		// DuckDB writes special floating point values in its own syntax (e.g. 'nan'::DOUBLE or 1e1000), and finite
 		// ones as numbers that Postgres reads as NUMERIC, which doesn't match a float4 exactly. ToString returns the
 		// shortest representation that converts back to the same value, which the Postgres float types accept.
