@@ -10132,7 +10132,10 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
 	if (expr->funcformat == COERCE_SQL_SYNTAX)
 	{
 		if (get_func_sql_syntax(expr, context))
+		{
+			pgduckdb_append_result_cast(buf, (Node *) expr);
 			return;
+		}
 	}
 
 	/*
@@ -10171,6 +10174,7 @@ get_func_expr(FuncExpr *expr, deparse_context *context,
 		get_rule_expr((Node *) lfirst(l), context, true);
 	}
 	appendStringInfoChar(buf, ')');
+	pgduckdb_append_result_cast(buf, (Node *) expr);
 }
 
 /*
@@ -10426,6 +10430,8 @@ get_windowfunc_expr_helper(WindowFunc *wfunc, deparse_context *context,
 		 */
 		appendStringInfoString(buf, "(?)");
 	}
+
+	pgduckdb_append_result_cast(buf, (Node *) wfunc);
 }
 
 /*
