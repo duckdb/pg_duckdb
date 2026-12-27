@@ -317,6 +317,15 @@ ExpressionToString(const duckdb::Expression &expr, const duckdb::string &column_
 		if (value.type().id() == duckdb::LogicalTypeId::DOUBLE) {
 			return "'" + value.ToString() + "'::pg_catalog.float8";
 		}
+		// DuckDB writes a blob as text with an escape sequence for some of its bytes, Postgres needs all bytes as one
+		// hexadecimal number.
+		if (value.type().id() == duckdb::LogicalTypeId::BLOB) {
+			duckdb::string hex;
+			for (unsigned char byte : duckdb::StringValue::Get(value)) {
+				hex += duckdb::StringUtil::Format("%02x", static_cast<int>(byte));
+			}
+			return "'\\x" + hex + "'::pg_catalog.bytea";
+		}
 		return value.ToSQLString();
 	}
 
