@@ -385,28 +385,57 @@ ConvertDoubleDatum(const duckdb::Value &value) {
 	return Float8GetDatum(value.GetValue<double>());
 }
 
+/*
+ * The magnitude of a signed value as the matching unsigned type. Negating the
+ * minimum of a signed type overflows, so the magnitude is computed from
+ * -(value + 1) + 1, which stays in range.
+ */
+template <class T>
+struct UnsignedMagnitude {
+	using type = typename duckdb::MakeUnsigned<T>::type;
+
+	static type
+	Of(T value) {
+		if (value < 0) {
+			return type(-(value + T(1))) + type(1);
+		}
+		return type(value);
+	}
+};
+
+template <>
+struct UnsignedMagnitude<hugeint_t> {
+	using type = uhugeint_t;
+
+	static type
+	Of(hugeint_t value) {
+		if (value < 0) {
+			value = -(value + hugeint_t(1));
+			return uhugeint_t(static_cast<uint64_t>(value.upper), value.lower) + uhugeint_t(1);
+		}
+		return uhugeint_t(static_cast<uint64_t>(value.upper), value.lower);
+	}
+};
+
 template <class T, class OP = DecimalConversionInteger>
 void
 ConvertNumeric(const duckdb::Value &ddb_value, idx_t scale, NumericVar &result) {
 	result.dscale = scale;
 
-	T value = ddb_value.GetValueUnsafe<T>();
-	if (value < 0) {
-		value = -value;
-		result.sign = NUMERIC_NEG;
-	} else {
-		result.sign = NUMERIC_POS;
-	}
+	T signed_value = ddb_value.GetValueUnsafe<T>();
+	result.sign = signed_value < 0 ? NUMERIC_NEG : NUMERIC_POS;
+	using UT = typename UnsignedMagnitude<T>::type;
+	UT value = UnsignedMagnitude<T>::Of(signed_value);
 
 	// divide the decimal into the integer part (before the decimal point) and fractional part (after the point)
-	T integer_part;
-	T fractional_part;
+	UT integer_part;
+	UT fractional_part;
 	if (scale == 0) {
 		integer_part = value;
 		fractional_part = 0;
 	} else {
-		integer_part = value / T(OP::GetPowerOfTen(scale));
-		fractional_part = value % T(OP::GetPowerOfTen(scale));
+		integer_part = value / UT(OP::GetPowerOfTen(scale));
+		fractional_part = value % UT(OP::GetPowerOfTen(scale));
 	}
 
 	constexpr idx_t MAX_DIGITS = sizeof(T) * 4;
@@ -417,8 +446,8 @@ ConvertNumeric(const duckdb::Value &ddb_value, idx_t scale, NumericVar &result) 
 	// split the integral part into parts of up to NBASE (4 digits => 0..9999)
 	integral_ndigits = 0;
 	while (integer_part > 0) {
-		integral_digits[integral_ndigits++] = uint16_t(integer_part % T(NBASE));
-		integer_part /= T(NBASE);
+		integral_digits[integral_ndigits++] = uint16_t(integer_part % UT(NBASE));
+		integer_part /= UT(NBASE);
 	}
 
 	result.weight = integral_ndigits - 1;
@@ -427,15 +456,19 @@ ConvertNumeric(const duckdb::Value &ddb_value, idx_t scale, NumericVar &result) 
 	// note that while it is technically possible to leave out zeros here this adds even more complications
 	// so we just always write digits for the full "scale", even if not strictly required
 	idx_t fractional_ndigits = (scale + DEC_DIGITS - 1) / DEC_DIGITS;
-	// fractional digits are LEFT aligned (for some unknown reason)
-	// that means if we write ".12" with a scale of 2 we actually need to write "1200", instead of "12"
-	// this means we need to "correct" the number 12 by multiplying by 100 in this case
-	// this correction factor is the "number of digits to the next full number"
-	int32_t correction = fractional_ndigits * DEC_DIGITS - scale;
-	fractional_part *= T(OP::GetPowerOfTen(correction));
+	// Fractional digits are LEFT aligned: ".12" with a scale of 2 is stored as the group "1200", not as "12". So the
+	// last group has to be padded with zeros up to DEC_DIGITS. Only that group is multiplied, because multiplying the
+	// whole fractional part overflows if the scale is close to the maximum of the type, e.g. for DECIMAL(9, 9).
+	idx_t padding = fractional_ndigits * DEC_DIGITS - scale;
 	for (idx_t i = 0; i < fractional_ndigits; i++) {
-		fractional_digits[i] = uint16_t(fractional_part % NBASE);
-		fractional_part /= NBASE;
+		if (i == 0 && padding > 0) {
+			UT group_size = UT(OP::GetPowerOfTen(DEC_DIGITS - padding));
+			fractional_digits[i] = uint16_t(fractional_part % group_size) * uint16_t(OP::GetPowerOfTen(padding));
+			fractional_part /= group_size;
+		} else {
+			fractional_digits[i] = uint16_t(fractional_part % UT(NBASE));
+			fractional_part /= UT(NBASE);
+		}
 	}
 
 	result.ndigits = integral_ndigits + fractional_ndigits;

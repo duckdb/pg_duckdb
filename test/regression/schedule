@@ -24,6 +24,7 @@ test: function
 test: guc_reserved_prefix
 test: gucs
 test: hugeint_conversion
+test: decimal_conversion
 test: issue_410
 test: issue_730
 test: issue_748
