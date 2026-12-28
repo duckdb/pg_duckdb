@@ -81,6 +81,55 @@ def test_text_join_filter_collation(cur: Cursor, column_type):
     )
 
 
+def test_text_join_filter_collation_cte(cur: Cursor):
+    """The join filters of all uses of a CTE are combined with OR"""
+    cur.sql("SET duckdb.force_execution = false")
+    if not cur.sql("SELECT EXISTS (SELECT FROM pg_collation WHERE collprovider = 'i')"):
+        pytest.skip("Postgres was built without ICU collations")
+
+    cur.sql("CREATE COLLATION scan_order (provider = icu, locale = 'en')")
+    cur.sql("CREATE TABLE probe_keys (id int, k text COLLATE scan_order)")
+    cur.sql(
+        "INSERT INTO probe_keys SELECT row_number() OVER (), prefix || n "
+        "FROM (VALUES ('A'), ('Z'), ('a'), ('z')) prefixes(prefix), "
+        "generate_series(100, 299) n, generate_series(1, 10)"
+    )
+    # More keys than dynamic_or_filter_threshold (50), so that DuckDB uses
+    # bounds. They are reversed in this collation.
+    for table, start in (("build_keys1", 100), ("build_keys2", 150)):
+        cur.sql(
+            f"CREATE TABLE {table} AS SELECT DISTINCT k FROM probe_keys "
+            "WHERE left(k, 1) IN ('Z', 'a') "
+            f"AND substr(k, 2)::int BETWEEN {start} AND {start + 99}"
+        )
+    cur.sql("ANALYZE probe_keys, build_keys1, build_keys2")
+
+    query = """
+        WITH c AS MATERIALIZED (SELECT id, k FROM probe_keys)
+        SELECT count(*) FROM c a JOIN c b USING (id)
+        WHERE a.k IN (SELECT k FROM build_keys1)
+        AND b.k IN (SELECT k FROM build_keys2)
+    """
+    assert cur.sql(query) == 1000
+
+    messages = []
+    cur.connection.add_notice_handler(
+        lambda diag: messages.append(diag.message_primary)
+    )
+    cur.sql("SET duckdb.force_execution = true")
+    cur.sql("SET client_min_messages = debug1")
+    assert cur.sql(query) == 1000
+    scan_queries = [m for m in messages if "PostgresSeqScanGlobalState" in m]
+    bounds = [
+        """(k COLLATE "C" >= 'Z100') AND (k COLLATE "C" <= 'a199')""",
+        """(k COLLATE "C" >= 'Z150') AND (k COLLATE "C" <= 'a249')""",
+    ]
+    assert any(
+        " OR " in scan_query and all(b in scan_query for b in bounds)
+        for scan_query in scan_queries
+    ), scan_queries
+
+
 # The schema of a test has the name of the test, and it only gets into the
 # search_path when that name is in lower case.
 @pytest.mark.parametrize("collation", ["C", "POSIX"], ids=["c", "posix"])
