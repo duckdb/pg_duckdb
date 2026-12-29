@@ -174,7 +174,7 @@ CREATE TEMP TABLE duckdb_numeric_from_pg_bare USING duckdb AS select 1::numeric 
 SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'duckdb_numeric_from_pg_bare'::regclass AND attname = 'x';
   format_type  
 ---------------
- numeric(18,3)
+ numeric(10,0)
 (1 row)
 
 -- Except if they are fully specified
@@ -307,7 +307,7 @@ VARCHAR	VARCHAR	VARCHAR
 pg_temp	main	CREATE TABLE duckdb_numeric(x DECIMAL(10,5));
 pg_temp	main	CREATE TABLE duckdb_numeric_bare(x DECIMAL(18,3));
 pg_temp	main	CREATE TABLE duckdb_numeric_from_pg(x DECIMAL(10,8));
-pg_temp	main	CREATE TABLE duckdb_numeric_from_pg_bare(x DECIMAL(18,3));
+pg_temp	main	CREATE TABLE duckdb_numeric_from_pg_bare(x DECIMAL(10,0));
 pg_temp	main	CREATE TABLE large_numeric_tbl_specified(a DECIMAL(38,20));
 pg_temp	main	CREATE TABLE t(b INTEGER);
 pg_temp	main	CREATE TABLE t_json("data" JSON);
