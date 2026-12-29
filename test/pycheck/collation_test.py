@@ -88,9 +88,9 @@ def test_text_join_filter_collation_cte(cur: Cursor):
         pytest.skip("Postgres was built without ICU collations")
 
     cur.sql("CREATE COLLATION scan_order (provider = icu, locale = 'en')")
-    cur.sql("CREATE TABLE probe_keys (id int, k text COLLATE scan_order)")
+    cur.sql("CREATE TABLE probe_keys (k text COLLATE scan_order)")
     cur.sql(
-        "INSERT INTO probe_keys SELECT row_number() OVER (), prefix || n "
+        "INSERT INTO probe_keys SELECT prefix || n "
         "FROM (VALUES ('A'), ('Z'), ('a'), ('z')) prefixes(prefix), "
         "generate_series(100, 299) n, generate_series(1, 10)"
     )
@@ -104,13 +104,16 @@ def test_text_join_filter_collation_cte(cur: Cursor):
         )
     cur.sql("ANALYZE probe_keys, build_keys1, build_keys2")
 
+    # The scan of the CTE only gets the filters if it can wait for the scans of
+    # both key tables. A join of the two uses does not allow that in debug
+    # builds of DuckDB, which run the build sides of joins one after another.
     query = """
-        WITH c AS MATERIALIZED (SELECT id, k FROM probe_keys)
-        SELECT count(*) FROM c a JOIN c b USING (id)
-        WHERE a.k IN (SELECT k FROM build_keys1)
-        AND b.k IN (SELECT k FROM build_keys2)
+        WITH c AS MATERIALIZED (SELECT k FROM probe_keys)
+        SELECT count(*) FROM c WHERE k IN (SELECT k FROM build_keys1)
+        UNION ALL
+        SELECT count(*) FROM c WHERE k IN (SELECT k FROM build_keys2)
     """
-    assert cur.sql(query) == 1000
+    assert cur.sql(query) == [2000, 2000]
 
     messages = []
     cur.connection.add_notice_handler(
@@ -118,7 +121,7 @@ def test_text_join_filter_collation_cte(cur: Cursor):
     )
     cur.sql("SET duckdb.force_execution = true")
     cur.sql("SET client_min_messages = debug1")
-    assert cur.sql(query) == 1000
+    assert cur.sql(query) == [2000, 2000]
     scan_queries = [m for m in messages if "PostgresSeqScanGlobalState" in m]
     bounds = [
         """(k COLLATE "C" >= 'Z100') AND (k COLLATE "C" <= 'a199')""",
