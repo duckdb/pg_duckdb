@@ -51,12 +51,25 @@ public:
 		return *database;
 	}
 
+	/*
+	 * Called when the DuckDB transaction of the cached connection ends. Secrets that were loaded in it are gone if it
+	 * is rolled back, so they need to be loaded again. This is also called while Postgres aborts a transaction, so it
+	 * must not throw.
+	 */
+	static void
+	AtDuckDBTransactionEnd(bool is_commit) noexcept {
+		if (!is_commit && manager_instance.secrets_loaded_in_transaction) {
+			manager_instance.InvalidateDuckDBSecrets();
+		}
+		manager_instance.secrets_loaded_in_transaction = false;
+	}
+
 	static void Reset();
 
 private:
 	DuckDBManager()
 	    : extensions_table_current_seq(0), database(nullptr), connection(nullptr), default_dbname("<!UNSET!>"),
-	      secrets_valid(false) {
+	      secrets_valid(false), secrets_loaded_in_transaction(false) {
 	}
 
 	DuckDBManager(const DuckDBManager &) = delete;
@@ -101,6 +114,8 @@ private:
 	duckdb::unique_ptr<duckdb::Connection> connection;
 	std::string default_dbname;
 	bool secrets_valid;
+	/* Whether the secrets were loaded in a DuckDB transaction that has not been committed yet */
+	bool secrets_loaded_in_transaction;
 };
 
 } // namespace pgduckdb
