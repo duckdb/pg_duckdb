@@ -78,6 +78,7 @@ test: transaction_isolation
 test: transactions
 test: type_support
 test: numeric_constants
+test: numeric_cast
 test: integer_division
 test: integer_result_cast
 test: result_types
