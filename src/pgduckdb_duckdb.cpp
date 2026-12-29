@@ -315,6 +315,8 @@ DuckDBManager::Reset() {
 	manager_instance.connection = nullptr;
 	delete manager_instance.database;
 	manager_instance.database = nullptr;
+	manager_instance.InvalidateDuckDBSecrets();
+	manager_instance.secrets_loaded_in_transaction = false;
 	UnclaimBgwSessionHint();
 }
 
@@ -421,6 +423,7 @@ DuckDBManager::RefreshConnectionState(duckdb::ClientContext &context) {
 		DropSecrets(context);
 		LoadSecrets(context);
 		secrets_valid = true;
+		secrets_loaded_in_transaction = context.transaction.HasActiveTransaction();
 	}
 }
 

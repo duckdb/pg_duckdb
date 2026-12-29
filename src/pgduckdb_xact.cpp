@@ -347,6 +347,7 @@ DuckdbXactCallback_Cpp(XactEvent event) {
 			// Commit the DuckDB transaction too
 			context.transaction.Commit();
 		}
+		DuckDBManager::AtDuckDBTransactionEnd(true);
 		break;
 
 	case XACT_EVENT_ABORT:
@@ -360,6 +361,9 @@ DuckdbXactCallback_Cpp(XactEvent event) {
 			temporary_duckdb_tables = temporary_duckdb_tables_old;
 			temporary_duckdb_tables_old.clear();
 		}
+		/* Before the rollback, because that can throw. A failed commit has already ended the DuckDB transaction, so
+		 * this is also needed if there is no active one. */
+		DuckDBManager::AtDuckDBTransactionEnd(false);
 		if (context.transaction.HasActiveTransaction()) {
 			// Abort the DuckDB transaction too
 			context.transaction.Rollback(nullptr);

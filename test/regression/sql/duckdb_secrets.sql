@@ -226,3 +226,31 @@ CASCADE;
 
 -- Remove aws extension
 DELETE FROM duckdb.extensions WHERE name = 'aws';
+
+-- Secrets that were loaded in a transaction that is rolled back are loaded again
+CREATE SERVER reload_s3_server TYPE 's3' FOREIGN DATA WRAPPER duckdb;
+
+-- The first query of a session fails
+\c
+SELECT * FROM duckdb.query($$ SELECT no_such_column $$);
+SELECT * FROM duckdb.query($$ SELECT name, scope FROM duckdb_secrets(); $$);
+
+-- The transaction of the first query is rolled back
+\c
+BEGIN;
+SELECT * FROM duckdb.query($$ SELECT 42 AS a $$);
+ROLLBACK;
+SELECT * FROM duckdb.query($$ SELECT name, scope FROM duckdb_secrets(); $$);
+
+-- The secrets were loaded before, but the server has changed since
+ALTER SERVER reload_s3_server OPTIONS (ADD scope 's3://my-bucket');
+BEGIN;
+SELECT * FROM duckdb.query($$ SELECT 42 AS a $$);
+ROLLBACK;
+SELECT * FROM duckdb.query($$ SELECT name, scope FROM duckdb_secrets(); $$);
+
+-- They are also loaded into a new DuckDB instance
+CALL duckdb.recycle_ddb();
+SELECT * FROM duckdb.query($$ SELECT name, scope FROM duckdb_secrets(); $$);
+
+DROP SERVER reload_s3_server;
