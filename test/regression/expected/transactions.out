@@ -77,11 +77,13 @@ SAVEPOINT my_savepoint;
 INSERT INTO t VALUES (3);
 ROLLBACK TO SAVEPOINT my_savepoint;
 COMMIT;
--- But savepoints are not allowed in DuckDB transactions
+-- They are also allowed in DuckDB transactions, but DuckDB can't be used after
+-- one (see also issue_761)
 BEGIN;
 INSERT INTO t_ddb VALUES (2);
 SAVEPOINT my_savepoint;
-ERROR:  (PGDuckDB/DuckdbSubXactCallback_Cpp) Not implemented Error: SAVEPOINT is not supported in DuckDB
+INSERT INTO t_ddb VALUES (3);
+ERROR:  (PGDuckDB/CreatePlan) Not implemented Error: SAVEPOINT and subtransactions are not supported in DuckDB
 ROLLBACK;;
 -- Also not already started ones
 BEGIN;

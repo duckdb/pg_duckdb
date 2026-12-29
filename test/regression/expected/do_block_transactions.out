@@ -1,0 +1,231 @@
+-- The statements of a DO block or a procedure are executed in a single
+-- transaction, so DuckDB can't commit them one by one
+CREATE TEMP TABLE do_ddb (a int) USING duckdb;
+CREATE TABLE do_pg (a int);
+DO $$
+BEGIN
+    INSERT INTO do_ddb VALUES (1);
+    INSERT INTO do_ddb VALUES (2);
+    RAISE EXCEPTION 'fail';
+END;
+$$;
+ERROR:  fail
+CONTEXT:  PL/pgSQL function inline_code_block line 5 at RAISE
+SELECT * FROM do_ddb ORDER BY a;
+ a 
+---
+(0 rows)
+
+-- Without an error all changes are kept
+DO $$
+BEGIN
+    INSERT INTO do_ddb VALUES (3);
+    INSERT INTO do_ddb VALUES (4);
+END;
+$$;
+SELECT * FROM do_ddb ORDER BY a;
+ a 
+---
+ 3
+ 4
+(2 rows)
+
+DO $$
+BEGIN
+    UPDATE do_ddb SET a = a + 10;
+    DELETE FROM do_ddb WHERE a = 13;
+    RAISE EXCEPTION 'fail';
+END;
+$$;
+ERROR:  fail
+CONTEXT:  PL/pgSQL function inline_code_block line 5 at RAISE
+SELECT * FROM do_ddb ORDER BY a;
+ a 
+---
+ 3
+ 4
+(2 rows)
+
+-- The state of a failed block doesn't affect later statements
+INSERT INTO do_ddb VALUES (5);
+SELECT * FROM do_ddb ORDER BY a;
+ a 
+---
+ 3
+ 4
+ 5
+(3 rows)
+
+-- Dynamic SQL, prepared statements and nested blocks
+PREPARE do_insert AS INSERT INTO do_ddb VALUES (6);
+DO $$
+BEGIN
+    EXECUTE 'INSERT INTO do_ddb VALUES (7)';
+    EXECUTE 'EXECUTE do_insert';
+    EXECUTE 'DO $i$ BEGIN INSERT INTO do_ddb VALUES (8); END $i$';
+    INSERT INTO do_ddb VALUES (9);
+    RAISE EXCEPTION 'fail';
+END;
+$$;
+ERROR:  fail
+CONTEXT:  PL/pgSQL function inline_code_block line 7 at RAISE
+SELECT * FROM do_ddb ORDER BY a;
+ a 
+---
+ 3
+ 4
+ 5
+(3 rows)
+
+DEALLOCATE do_insert;
+-- Procedures
+CREATE PROCEDURE do_proc(fail boolean) LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO do_ddb VALUES (20);
+    IF fail THEN
+        RAISE EXCEPTION 'fail';
+    END IF;
+END;
+$$;
+CALL do_proc(true);
+ERROR:  fail
+CONTEXT:  PL/pgSQL function do_proc(boolean) line 5 at RAISE
+SELECT * FROM do_ddb ORDER BY a;
+ a 
+---
+ 3
+ 4
+ 5
+(3 rows)
+
+CALL do_proc(false);
+SELECT * FROM do_ddb ORDER BY a;
+ a  
+----
+  3
+  4
+  5
+ 20
+(4 rows)
+
+CREATE PROCEDURE do_sql_proc() LANGUAGE sql AS $$
+    INSERT INTO do_ddb VALUES (21);
+    SELECT 1 / count(*) FROM do_pg;
+$$;
+\set VERBOSITY terse
+CALL do_sql_proc();
+ERROR:  (PGDuckDB/Duckdb_ExecCustomScan_Cpp) Invalid Input Error: Division by zero in expression (1 // count_star()). Use TRY(...) to return NULL for this expression, or SET error_on_division_by_zero=false to return NULL for all divisions by zero.
+\set VERBOSITY default
+SELECT * FROM do_ddb ORDER BY a;
+ a  
+----
+  3
+  4
+  5
+ 20
+(4 rows)
+
+-- COMMIT and ROLLBACK start a new transaction, which is not a top level
+-- statement either
+TRUNCATE do_ddb;
+DO $$
+BEGIN
+    INSERT INTO do_ddb VALUES (1);
+    COMMIT;
+    INSERT INTO do_ddb VALUES (2);
+    ROLLBACK;
+    INSERT INTO do_ddb VALUES (3);
+    COMMIT;
+    INSERT INTO do_ddb VALUES (4);
+    RAISE EXCEPTION 'fail';
+END;
+$$;
+ERROR:  fail
+CONTEXT:  PL/pgSQL function inline_code_block line 10 at RAISE
+SELECT * FROM do_ddb ORDER BY a;
+ a 
+---
+ 1
+ 3
+(2 rows)
+
+CREATE PROCEDURE do_commit_proc() LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO do_ddb VALUES (5);
+    COMMIT;
+    INSERT INTO do_ddb VALUES (6);
+END;
+$$;
+DO $$
+BEGIN
+    CALL do_commit_proc();
+    INSERT INTO do_ddb VALUES (7);
+    RAISE EXCEPTION 'fail';
+END;
+$$;
+ERROR:  fail
+CONTEXT:  PL/pgSQL function inline_code_block line 5 at RAISE
+SELECT * FROM do_ddb ORDER BY a;
+ a 
+---
+ 1
+ 3
+ 5
+(3 rows)
+
+-- Like in a function, writes to DuckDB and Postgres can't be mixed, because
+-- they can't be committed together
+DO $$
+BEGIN
+    INSERT INTO do_ddb VALUES (30);
+    INSERT INTO do_pg VALUES (30);
+END;
+$$;
+ERROR:  Writing to DuckDB and Postgres tables in the same transaction block is not supported
+CONTEXT:  SQL statement "INSERT INTO do_pg VALUES (30)"
+PL/pgSQL function inline_code_block line 4 at SQL statement
+DO $$
+BEGIN
+    INSERT INTO do_pg VALUES (31);
+    INSERT INTO do_ddb VALUES (31);
+END;
+$$;
+ERROR:  (PGDuckDB/DuckdbExecutorStartHook_Cpp) Not implemented Error: Writing to DuckDB and Postgres tables in the same transaction block is not supported
+CONTEXT:  SQL statement "INSERT INTO do_ddb VALUES (31)"
+PL/pgSQL function inline_code_block line 4 at SQL statement
+-- ...unless they are in different transactions
+DO $$
+BEGIN
+    INSERT INTO do_ddb VALUES (32);
+    COMMIT;
+    INSERT INTO do_pg VALUES (32);
+    COMMIT;
+    INSERT INTO do_ddb VALUES (33);
+END;
+$$;
+SELECT * FROM do_pg ORDER BY a;
+ a  
+----
+ 32
+(1 row)
+
+SELECT * FROM do_ddb WHERE a >= 30 ORDER BY a;
+ a  
+----
+ 32
+ 33
+(2 rows)
+
+-- Statements at the top level after a block are committed one by one again, so
+-- they can write to both
+INSERT INTO do_ddb VALUES (40);
+INSERT INTO do_pg VALUES (40);
+DROP TABLE do_ddb, do_pg;
+-- This procedure can only be called at the top level
+CALL duckdb.recycle_ddb();
+-- (the message depends on the Postgres version)
+\set VERBOSITY sqlstate
+DO $$ BEGIN CALL duckdb.recycle_ddb(); END $$;
+ERROR:  25001
+\set VERBOSITY default
+DROP PROCEDURE do_proc, do_sql_proc, do_commit_proc;

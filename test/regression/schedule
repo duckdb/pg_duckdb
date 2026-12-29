@@ -14,6 +14,7 @@ test: create_schema
 test: create_table_as
 test: cte
 test: date
+test: do_block_transactions
 test: domain
 test: duckdb_only_functions
 test: duckdb_recycle
@@ -31,6 +32,7 @@ test: issue_410
 test: issue_730
 test: issue_748
 test: issue_749
+test: issue_761
 test: issue_789
 test: issue_796
 test: issue_802

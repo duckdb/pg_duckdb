@@ -430,7 +430,7 @@ MainThreadDispatcher::ProcessPending() {
 }
 
 MainThreadDispatcher::Scope::Scope(duckdb::ClientContext &_context)
-    : context(_context), accepting(true), query_failed(false), cleanups() {
+    : context(_context), accepting(true), query_failed(false), suspended(false), cleanups() {
 	D_ASSERT(IsMainThread());
 	auto &state = GetState();
 	size_t stale_scopes = 0;
@@ -514,6 +514,23 @@ MainThreadDispatcher::Scope::AddCleanup(std::function<void(bool query_failed)> c
 void
 MainThreadDispatcher::Scope::MarkQueryFailed() {
 	query_failed = true;
+}
+
+void
+MainThreadDispatcher::Scope::SetSuspended(bool _suspended) {
+	suspended = _suspended;
+}
+
+bool
+MainThreadDispatcher::HasSuspendedCleanups() {
+	D_ASSERT(IsMainThread());
+	auto &state = GetState();
+	std::lock_guard<std::mutex> lock(state.mutex);
+	return std::any_of(state.scopes.begin(), state.scopes.end(), [&state](const ScopeEntry &entry) {
+		// The Scope object of an earlier transaction may be gone (see Scope::Scope)
+		return entry.transaction_generation == state.transaction_generation && entry.scope->suspended &&
+		       !entry.scope->cleanups.empty();
+	});
 }
 
 MainThreadDispatcher::Scope *
