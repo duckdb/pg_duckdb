@@ -1417,6 +1417,29 @@ RunsProceduralCode(Node *parsetree) {
 	return language != ClanguageId && language != INTERNALlanguageId;
 }
 
+/*
+ * Executes a statement for which RunsProceduralCode is true.
+ *
+ * This is a separate function because of PG_TRY: in a function that also
+ * changes its arguments or variables, GCC warns that longjmp might clobber
+ * those.
+ */
+static void
+ProcessProceduralCode(PlannedStmt *pstmt, const char *query_string, bool read_only_tree, ProcessUtilityContext context,
+                      ParamListInfo params, struct QueryEnvironment *query_env, DestReceiver *dest,
+                      QueryCompletion *qc) {
+	bool prev_running = pgduckdb::SetRunningProceduralCode(true);
+	PG_TRY();
+	{
+		prev_process_utility_hook(pstmt, query_string, read_only_tree, context, params, query_env, dest, qc);
+	}
+	PG_FINALLY();
+	{
+		pgduckdb::SetRunningProceduralCode(prev_running);
+	}
+	PG_END_TRY();
+}
+
 static void
 DuckdbUtilityHook_Cpp(PlannedStmt *pstmt, const char *query_string, bool read_only_tree, ProcessUtilityContext context,
                       ParamListInfo params, struct QueryEnvironment *query_env, DestReceiver *dest,
@@ -1480,12 +1503,7 @@ DuckdbUtilityHook_Cpp(PlannedStmt *pstmt, const char *query_string, bool read_on
 		 * are not. DuckDB would commit each of them right away otherwise.
 		 */
 		pgduckdb::SetStatementTopLevel(false);
-		bool prev_running = pgduckdb::SetRunningProceduralCode(true);
-		PG_TRY();
-		{ prev_process_utility_hook(pstmt, query_string, read_only_tree, context, params, query_env, dest, qc); }
-		PG_FINALLY();
-		{ pgduckdb::SetRunningProceduralCode(prev_running); }
-		PG_END_TRY();
+		ProcessProceduralCode(pstmt, query_string, read_only_tree, context, params, query_env, dest, qc);
 	} else {
 		prev_process_utility_hook(pstmt, query_string, read_only_tree, context, params, query_env, dest, qc);
 	}
